@@ -118,12 +118,14 @@ export async function sendPushNotification(userId, { title, body, data = {} }) {
 
     console.log(`[FCM] Push sent to user ${userId}: ${response.successCount} succeeded, ${response.failureCount} failed`);
 
-    // Clean up invalid or unregistered tokens from database
+    // Clean up invalid or unregistered tokens from database and log exact FCM errors
     if (response.failureCount > 0) {
       const tokensToRemove = [];
       response.responses.forEach((resp, idx) => {
         if (!resp.success) {
           const errCode = resp.error?.code;
+          const errMsg = resp.error?.message;
+          console.error(`[FCM] Token failure [${idx}]: ${errCode || "UNKNOWN_ERROR"} - ${errMsg || "No error message"}`);
           if (
             errCode === "messaging/invalid-registration-token" ||
             errCode === "messaging/registration-token-not-registered"

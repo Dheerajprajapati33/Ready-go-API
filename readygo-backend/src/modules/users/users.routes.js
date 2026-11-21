@@ -147,11 +147,14 @@ router.delete("/devices/:deviceId", requireAuth, asyncHandler(async (req, res) =
 router.post("/devices/register", requireAuth, validateBody(z.object({
   deviceId: z.string().min(1),
   platform: z.enum(["android", "ios", "web"]).optional().default("android"),
-  pushToken: z.string().optional()
+  pushToken: z.string().optional(),
+  fcmToken: z.string().optional()
 }).passthrough()), asyncHandler(async (req, res) => {
+  const token = req.body.pushToken || req.body.fcmToken;
+  if (!token) return fail(res, 400, "pushToken or fcmToken is required", "VALIDATION_ERROR");
   const device = await Device.findOneAndUpdate(
     { userId: req.user._id, deviceId: req.body.deviceId },
-    { ...req.body, userId: req.user._id },
+    { ...req.body, userId: req.user._id, platform: req.body.platform || "android", pushToken: token },
     { upsert: true, new: true, runValidators: true }
   );
   return ok(res, device, "Device registered");

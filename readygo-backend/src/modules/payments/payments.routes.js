@@ -27,6 +27,15 @@ router.get("/payments/methods", requireAuth, (req, res) => {
   ], "Payment methods retrieved");
 });
 
+// Payment Gateway Configuration for Frontend
+router.get("/payments/config", requireAuth, (req, res) => {
+  return ok(res, {
+    provider: isRazorpayConfigured() ? "razorpay" : "mock",
+    isConfigured: isRazorpayConfigured(),
+    keyId: isRazorpayConfigured() ? getRazorpayKeyId() : ""
+  }, "Payment gateway configuration");
+});
+
 // Create Payment Intent
 const createIntentSchema = z.object({
   purpose: z.enum(["RIDE_PAYMENT", "WALLET_TOPUP"]).default("RIDE_PAYMENT"),

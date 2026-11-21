@@ -56,9 +56,14 @@ RiderPage(User)
 
 ---
 
-### 1.1 `POST /auth/otp/send` — [STEP 1.1: WORK START]
-- **Purpose:** Rider mobile number par 6-digit verification OTP send karta hai.
+### 1.1 `POST /auth/otp/send` — [STEP 1.1: WORK START - SEND REAL SMS OTP]
+- **Purpose:** Rider mobile number par 6-digit verification code ka Real SMS send karta hai.
 - **Auth Required:** `NO`
+- **SMS Gateway Details:**
+  - **Provider:** Deus Creation HTTP Gateway
+  - **Sender ID:** `ROHIPA`
+  - **DLT Template ID:** `1707165538475778811`
+  - **Template Message:** `Dear Customer Your verification code is {otp} Regards Rohi`
 - **Request Body:**
 ```json
 {
@@ -78,7 +83,7 @@ RiderPage(User)
   "message": "OTP sent"
 }
 ```
-*(Dev Mode Note: OTP backend terminal par `[DEV OTP] +919876543210: 123456` print hota hai).*
+**(Dev Mode Note: Real SMS deliver hone ke sath-sath local debugging ke liye backend terminal par bhi `[DEV OTP] +919876543210: 123456` print hota hai).**
 
 ---
 
@@ -933,9 +938,15 @@ DriverPage
 
 ---
 
-### 1.0 `POST /driver/auth/otp/send` — [STEP 1.0: WORK START - DRIVER SEND OTP]
-- **Purpose:** Driver app me mobile number verify karne ke liye OTP bhejta hai.
+### 1.0 `POST /driver/auth/otp/send` — [STEP 1.0: WORK START - DRIVER SEND REAL SMS OTP]
+- **Purpose:** Driver app me mobile number verify karne ke liye 6-digit verification code ka Real SMS send karta hai.
 - **URL:** `POST {{baseUrl}}/driver/auth/otp/send`
+- **Auth Required:** `NO`
+- **SMS Gateway Details:**
+  - **Provider:** Deus Creation HTTP Gateway
+  - **Sender ID:** `ROHIPA`
+  - **DLT Template ID:** `1707165538475778811`
+  - **Template Message:** `Dear Customer Your verification code is {otp} Regards Rohi`
 - **Request Body:**
 ```json
 {
@@ -944,7 +955,19 @@ DriverPage
   "purpose": "login"
 }
 ```
-- **Dev Mode:** Terminal me `[DEV OTP] [DRIVER] +919876543212: XXXXXX` print hota hai.
+- **Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "phone": "+919876543212",
+    "role": "driver",
+    "expiresInSeconds": 300
+  },
+  "message": "Driver OTP sent"
+}
+```
+*(Dev Mode Note: Real SMS deliver hone ke sath-sath local debugging ke liye terminal me bhi `[DEV OTP] [DRIVER] +919876543212: XXXXXX` print hota hai).*
 
 ---
 

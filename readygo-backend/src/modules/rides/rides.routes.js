@@ -56,6 +56,7 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
 
   emitRideStatus(ride._id, ride.status);
   DriverProfile.find({ availability: "ONLINE" }).limit(10).then(drivers => {
+    console.log(`[Ride Dispatch] Found ${drivers.length} online driver(s) for ride ${ride._id}. Dispatching socket offers & push notifications...`);
     const fareAmount = Math.round((total || 5000) / 100);
     const pickupAddr = pickup?.address || "Pickup Location";
     const dropoffAddr = dropoff?.address || "Destination";

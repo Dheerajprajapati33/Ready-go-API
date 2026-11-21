@@ -372,7 +372,8 @@ export function emitDriverOffer(driverId, offerId, rideSummary = {}, pickupDista
     expiry: Number(expiry) || 30
   };
 
-  ioInstance.to(`room:driver_${driverId}`).to(`driver:${driverId}`).emit("driver:offer", payload);
+  ioInstance.to(`room:driver_${driverId}`).to(`driver:${driverId}`).to(`room:user_${driverId}`).to(`user:${driverId}`).emit("driver:offer", payload);
+  console.log(`[Socket] Emitted driver:offer for ride ${sanitizedRide.rideId} to driver ${driverId}`);
 }
 
 /**

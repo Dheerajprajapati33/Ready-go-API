@@ -15,6 +15,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { sendPushNotification } from "../../services/notificationService.js";
+import { sendOtpSms } from "../../services/smsService.js";
 
 const router = Router();
 const otpLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
@@ -28,6 +29,7 @@ router.post("/otp/send", otpLimiter, validateBody(sendSchema), asyncHandler(asyn
   await OtpChallenge.deleteMany({ phone, purpose: req.body.purpose });
   await OtpChallenge.create({ phone, purpose: req.body.purpose, codeHash, expiresAt: new Date(Date.now() + Number(process.env.OTP_TTL_MINUTES || 5) * 60000) });
   // Replace console delivery with an SMS provider adapter before production.
+  await sendOtpSms(req.body.phone || phone, otp);
   if (process.env.OTP_DEV_MODE === "true") console.log(`[DEV OTP] ${phone}: ${otp}`);
   return ok(res, { phone, expiresInSeconds: Number(process.env.OTP_TTL_MINUTES || 5) * 60 }, "OTP sent");
 }));
@@ -43,14 +45,11 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
 
   let user = await User.findOne({ phone });
   const isNewUser = !user;
-  const requestedRole = req.body.role || (user?.role === "admin" ? "admin" : "rider");
+  const requestedRole = req.body.role || user?.role || "rider";
   if (!user) {
     user = await User.create({ phone, role: requestedRole });
   } else if (req.body.role && user.role !== req.body.role) {
     user.role = req.body.role;
-    await user.save();
-  } else if (!req.body.role && user.role === "driver") {
-    user.role = "rider";
     await user.save();
   }
 
@@ -121,10 +120,18 @@ router.post("/logout", requireAuth, asyncHandler(async (req, res) => {
 }));
 
 router.post("/devices/register", requireAuth, validateBody(z.object({
-  deviceId: z.string().min(1), platform: z.enum(["android", "ios", "web"]), pushToken: z.string().min(1)
+  deviceId: z.string().min(1),
+  platform: z.enum(["android", "ios", "web"]).default("android").optional(),
+  pushToken: z.string().optional(),
+  fcmToken: z.string().optional()
 })), asyncHandler(async (req, res) => {
-  const device = await Device.findOneAndUpdate({ userId: req.user._id, deviceId: req.body.deviceId },
-    { ...req.body, userId: req.user._id }, { upsert: true, new: true, runValidators: true });
+  const token = req.body.pushToken || req.body.fcmToken;
+  if (!token) return fail(res, 400, "pushToken or fcmToken is required", "VALIDATION_ERROR");
+  const device = await Device.findOneAndUpdate(
+    { userId: req.user._id, deviceId: req.body.deviceId },
+    { userId: req.user._id, deviceId: req.body.deviceId, platform: req.body.platform || "android", pushToken: token },
+    { upsert: true, new: true, runValidators: true }
+  );
   return ok(res, device, "Device registered");
 }));
 router.delete("/devices/:deviceId", requireAuth, asyncHandler(async (req, res) => {

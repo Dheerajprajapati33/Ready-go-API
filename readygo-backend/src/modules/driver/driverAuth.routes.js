@@ -15,6 +15,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { sendPushNotification } from "../../services/notificationService.js";
+import { sendOtpSms } from "../../services/smsService.js";
 
 const router = Router();
 const otpLimiter = rateLimit({
@@ -60,6 +61,7 @@ router.post("/otp/send", otpLimiter, validateBody(sendSchema), asyncHandler(asyn
     expiresAt: new Date(Date.now() + Number(process.env.OTP_TTL_MINUTES || 5) * 60000)
   });
 
+  await sendOtpSms(req.body.phone || phone, otp);
   if (process.env.OTP_DEV_MODE === "true") {
     console.log(`[DEV OTP] [DRIVER] ${phone}: ${otp}`);
   }
@@ -264,12 +266,15 @@ router.post("/logout", requireAuth, asyncHandler(async (req, res) => {
  */
 router.post("/devices/register", requireAuth, validateBody(z.object({
   deviceId: z.string().min(1),
-  platform: z.enum(["android", "ios", "web"]).default("android"),
-  pushToken: z.string().min(1)
+  platform: z.enum(["android", "ios", "web"]).default("android").optional(),
+  pushToken: z.string().optional(),
+  fcmToken: z.string().optional()
 })), asyncHandler(async (req, res) => {
+  const token = req.body.pushToken || req.body.fcmToken;
+  if (!token) return fail(res, 400, "pushToken or fcmToken is required", "VALIDATION_ERROR");
   const device = await Device.findOneAndUpdate(
     { userId: req.user._id, deviceId: req.body.deviceId },
-    { ...req.body, userId: req.user._id, platform: req.body.platform || "android" },
+    { userId: req.user._id, deviceId: req.body.deviceId, platform: req.body.platform || "android", pushToken: token },
     { upsert: true, new: true, runValidators: true }
   );
   return ok(res, device, "Driver device registered");

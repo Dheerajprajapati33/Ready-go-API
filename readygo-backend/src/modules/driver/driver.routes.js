@@ -20,12 +20,15 @@ router.use("/driver/auth", driverAuthRoutes);
 // Driver FCM Push Notification Device Registration
 router.post("/driver/devices/register", requireAuth, allowRoles("driver", "admin", "rider"), validateBody(z.object({
   deviceId: z.string().min(1),
-  platform: z.enum(["android", "ios", "web"]).default("android"),
-  pushToken: z.string().min(1)
+  platform: z.enum(["android", "ios", "web"]).default("android").optional(),
+  pushToken: z.string().optional(),
+  fcmToken: z.string().optional()
 })), asyncHandler(async (req, res) => {
+  const token = req.body.pushToken || req.body.fcmToken;
+  if (!token) return fail(res, 400, "pushToken or fcmToken is required", "VALIDATION_ERROR");
   const device = await Device.findOneAndUpdate(
     { userId: req.user._id, deviceId: req.body.deviceId },
-    { ...req.body, userId: req.user._id, platform: req.body.platform || "android" },
+    { userId: req.user._id, deviceId: req.body.deviceId, platform: req.body.platform || "android", pushToken: token },
     { upsert: true, new: true, runValidators: true }
   );
   return ok(res, device, "Driver device registered");
@@ -97,7 +100,7 @@ router.patch("/driver/availability", requireAuth, allowRoles("driver", "admin", 
   if(req.body.vehicleCategory)p.vehicleCategory=req.body.vehicleCategory;
   await p.save(); return ok(res,{status:p.availability},"Availability updated");
 }));
-router.post("/driver/location",requireAuth,allowRoles("driver"),validateBody(z.object({latitude:z.number().min(-90).max(90),longitude:z.number().min(-180).max(180),accuracyMeters:z.number().min(0).max(10000).optional(),heading:z.number().min(0).max(360).optional(),speedMps:z.number().min(0).max(150).optional(),recordedAt:z.string().datetime().optional()})),asyncHandler(async(req,res)=>{
+router.post("/driver/location",requireAuth,allowRoles("driver","admin","rider"),validateBody(z.object({latitude:z.number().min(-90).max(90),longitude:z.number().min(-180).max(180),accuracyMeters:z.number().min(0).max(10000).optional(),heading:z.number().min(0).max(360).optional(),speedMps:z.number().min(0).max(150).optional(),recordedAt:z.string().datetime().optional()})),asyncHandler(async(req,res)=>{
   const p=await profileFor(req.user);
   p.lastLocation={...req.body,recordedAt:req.body.recordedAt?new Date(req.body.recordedAt):new Date()};
   await p.save();
@@ -107,8 +110,8 @@ router.post("/driver/location",requireAuth,allowRoles("driver"),validateBody(z.o
   }
   return ok(res,{received:true,recordedAt:p.lastLocation.recordedAt});
 }));
-router.post("/driver/heartbeat",requireAuth,allowRoles("driver"),(req,res)=>ok(res,{alive:true,receivedAt:new Date().toISOString()}));
-router.get("/driver/profile",requireAuth,allowRoles("driver"),asyncHandler(async(req,res)=>{
+router.post("/driver/heartbeat",requireAuth,allowRoles("driver","admin","rider"),(req,res)=>ok(res,{alive:true,receivedAt:new Date().toISOString()}));
+router.get("/driver/profile",requireAuth,allowRoles("driver","admin","rider"),asyncHandler(async(req,res)=>{
   const p=await profileFor(req.user);
   return ok(res,{id:req.user._id,phone:req.user.phone,fullName:req.user.fullName,applicationStatus:p.applicationStatus,availability:p.availability,averageRating:p.averageRating,totalRatings:p.totalRatings});
 }));
