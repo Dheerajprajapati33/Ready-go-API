@@ -61,7 +61,7 @@ router.post("/otp/send", otpLimiter, validateBody(sendSchema), asyncHandler(asyn
     expiresAt: new Date(Date.now() + Number(process.env.OTP_TTL_MINUTES || 5) * 60000)
   });
 
-  await sendOtpSms(req.body.phone || phone, otp);
+  sendOtpSms(req.body.phone || phone, otp).catch(err => console.error("[Driver SMS Dispatch Error]:", err.message));
   if (process.env.OTP_DEV_MODE === "true") {
     console.log(`[DEV OTP] [DRIVER] ${phone}: ${otp}`);
   }

@@ -36,7 +36,8 @@ export async function sendOtpSms(phone, otp) {
       headers: {
         "Content-Type": "application/x-www-form-urlencoded"
       },
-      body: params.toString()
+      body: params.toString(),
+      signal: AbortSignal.timeout(8000)
     });
 
     const data = await response.json();
