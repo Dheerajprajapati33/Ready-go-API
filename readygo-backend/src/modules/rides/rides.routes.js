@@ -29,6 +29,17 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
     quote = await FareQuote.findOne({ _id: req.body.quoteId, riderId: req.user._id });
   }
 
+  // Deduplicate rapid double-taps / duplicate ride creation requests within 10 seconds
+  const recentActiveRide = await Ride.findOne({
+    riderId: req.user._id,
+    status: { $in: ["REQUESTED", "SEARCHING_DRIVER"] },
+    createdAt: { $gte: new Date(Date.now() - 10000) }
+  }).sort({ createdAt: -1 });
+
+  if (recentActiveRide) {
+    return ok(res, recentActiveRide, "Ride already requested; searching for nearby drivers", 200);
+  }
+
   const categoryId = req.body.categoryId || "moto";
   const pickup = quote?.pickup || req.body.pickup || { latitude: 28.6139, longitude: 77.2090, address: "Current Location" };
   const dropoff = quote?.dropoff || req.body.dropoff || { latitude: 28.5355, longitude: 77.3910, address: "Destination Location" };

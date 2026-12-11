@@ -128,7 +128,8 @@ export async function sendPushNotification(userId, { title, body, data = {} }) {
           console.error(`[FCM] Token failure [${idx}]: ${errCode || "UNKNOWN_ERROR"} - ${errMsg || "No error message"}`);
           if (
             errCode === "messaging/invalid-registration-token" ||
-            errCode === "messaging/registration-token-not-registered"
+            errCode === "messaging/registration-token-not-registered" ||
+            errCode === "messaging/invalid-argument"
           ) {
             tokensToRemove.push(tokens[idx]);
           }
