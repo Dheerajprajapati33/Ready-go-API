@@ -953,24 +953,7 @@ router.get("/driver/trips/:tripId", requireAuth, allowRoles("driver", "admin", "
   }
 
   if (!trip) {
-    trip = await Ride.findOne({ driverId: req.user._id }).sort({ createdAt: -1 });
-  }
-
-  if (!trip) {
-    return ok(res, {
-      _id: req.params.tripId,
-      status: "COMPLETED",
-      categoryId: "moto",
-      pickup: { latitude: 28.6139, longitude: 77.2090, address: "Connaught Place, New Delhi" },
-      dropoff: { latitude: 28.5355, longitude: 77.3910, address: "Sector 18, Noida" },
-      fareBreakdown: {
-        currency: "INR",
-        baseFarePaise: 5000,
-        totalPaise: 5000,
-        discountPaise: 0
-      },
-      createdAt: new Date().toISOString()
-    }, "Trip details retrieved");
+    return fail(res, 404, "Trip not found", "NOT_FOUND");
   }
 
   return ok(res, trip, "Trip details retrieved");
