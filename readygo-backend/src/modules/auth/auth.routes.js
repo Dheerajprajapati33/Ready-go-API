@@ -15,7 +15,6 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { sendPushNotification } from "../../services/notificationService.js";
-import { sendOtpSms } from "../../services/smsService.js";
 
 const router = Router();
 const otpLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
@@ -29,7 +28,6 @@ router.post("/otp/send", otpLimiter, validateBody(sendSchema), asyncHandler(asyn
   await OtpChallenge.deleteMany({ phone, purpose: req.body.purpose });
   await OtpChallenge.create({ phone, purpose: req.body.purpose, codeHash, expiresAt: new Date(Date.now() + Number(process.env.OTP_TTL_MINUTES || 5) * 60000) });
   // Replace console delivery with an SMS provider adapter before production.
-  sendOtpSms(req.body.phone || phone, otp).catch(err => console.error("[SMS Dispatch Error]:", err.message));
   if (process.env.OTP_DEV_MODE === "true") console.log(`[DEV OTP] ${phone}: ${otp}`);
   return ok(res, { phone, expiresInSeconds: Number(process.env.OTP_TTL_MINUTES || 5) * 60 }, "OTP sent");
 }));
