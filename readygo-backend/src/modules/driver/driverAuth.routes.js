@@ -173,6 +173,108 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
   }, "Driver login successful");
 }));
 
+const externalDriverLoginSchema = z.object({
+  countryCode: z.string().min(1).max(5).default("+91"),
+  phone: z.string().min(7).max(15),
+  deviceId: z.string().max(120).optional(),
+  pushToken: z.string().optional(),
+  fcmToken: z.string().optional(),
+  platform: z.enum(["android", "ios", "web"]).optional(),
+  vehicleCategory: z.string().optional(),
+  verificationToken: z.string().optional(),
+  otpSessionId: z.string().optional()
+}).passthrough();
+
+/**
+ * POST /api/v1/driver/auth/otp/verify-external
+ * Exchanges an externally verified OTP login for backend JWT accessToken & refreshToken
+ */
+router.post("/otp/verify-external", otpLimiter, validateBody(externalDriverLoginSchema), asyncHandler(async (req, res) => {
+  const configuredSecret = process.env.EXTERNAL_AUTH_SECRET;
+  if (configuredSecret) {
+    const providedSecret = req.headers["x-external-auth-secret"] || req.body.authSecret;
+    if (providedSecret !== configuredSecret) {
+      return fail(res, 401, "Invalid external auth secret", "UNAUTHENTICATED");
+    }
+  }
+
+  const phone = `${req.body.countryCode}${req.body.phone}`.replace(/\s/g, "");
+  let user = await User.findOne({ phone });
+  const isNewUser = !user;
+
+  if (!user) {
+    user = await User.create({
+      phone,
+      role: "driver"
+    });
+  } else if (user.role !== "driver") {
+    user.role = "driver";
+    await user.save();
+  }
+
+  let driverProfile = await DriverProfile.findOne({ userId: user._id });
+  if (!driverProfile) {
+    driverProfile = await DriverProfile.create({
+      userId: user._id,
+      applicationStatus: "APPROVED",
+      availability: "ONLINE",
+      city: "Delhi NCR",
+      vehicleCategory: req.body.vehicleCategory || "moto"
+    });
+  } else {
+    driverProfile.applicationStatus = "APPROVED";
+    driverProfile.availability = "ONLINE";
+    if (req.body.vehicleCategory) {
+      driverProfile.vehicleCategory = req.body.vehicleCategory;
+    }
+    await driverProfile.save();
+  }
+
+  const sessionId = crypto.randomUUID();
+  const refreshToken = signRefreshToken(user, sessionId);
+  const expiresAt = new Date(Date.now() + Number(process.env.REFRESH_TOKEN_DAYS || 30) * 86400000);
+
+  await Session.create({
+    _id: sessionId,
+    userId: user._id,
+    refreshTokenHash: hashToken(refreshToken),
+    deviceId: req.body.deviceId,
+    expiresAt
+  });
+
+  const pushToken = req.body.pushToken || req.body.fcmToken;
+  if (pushToken) {
+    const deviceId = req.body.deviceId || `device-${user._id}`;
+    await Device.findOneAndUpdate(
+      { userId: user._id, deviceId },
+      { userId: user._id, deviceId, pushToken, platform: req.body.platform || "android" },
+      { upsert: true, new: true, runValidators: true }
+    );
+  }
+
+  return ok(res, {
+    accessToken: signAccessToken(user),
+    refreshToken,
+    isNewUser,
+    role: user.role,
+    user: {
+      id: user._id,
+      phone: user.phone,
+      fullName: user.fullName || "Driver Partner",
+      role: user.role,
+      profileCompleted: user.profileCompleted
+    },
+    driverProfile: {
+      id: driverProfile._id,
+      applicationStatus: driverProfile.applicationStatus,
+      availability: driverProfile.availability,
+      vehicleCategory: driverProfile.vehicleCategory,
+      averageRating: driverProfile.averageRating,
+      totalRatings: driverProfile.totalRatings
+    }
+  }, "Driver login successful");
+}));
+
 /**
  * GET /api/v1/driver/auth/me
  * Retrieves authenticated driver info

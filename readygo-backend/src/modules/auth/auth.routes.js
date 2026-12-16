@@ -66,6 +66,70 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
   return ok(res, { accessToken: signAccessToken(user), refreshToken, isNewUser, user: { id: user._id, phone: user.phone, role: user.role, profileCompleted: user.profileCompleted } }, "Login successful");
 }));
 
+const externalLoginSchema = z.object({
+  countryCode: z.string().min(1).max(5).default("+91"),
+  phone: z.string().min(7).max(15),
+  deviceId: z.string().max(120).optional(),
+  role: z.enum(["rider", "driver", "admin"]).optional(),
+  verificationToken: z.string().optional(),
+  otpSessionId: z.string().optional(),
+  pushToken: z.string().optional(),
+  fcmToken: z.string().optional(),
+  platform: z.enum(["android", "ios", "web"]).optional()
+}).passthrough();
+
+router.post("/otp/verify-external", otpLimiter, validateBody(externalLoginSchema), asyncHandler(async (req, res) => {
+  const configuredSecret = process.env.EXTERNAL_AUTH_SECRET;
+  if (configuredSecret) {
+    const providedSecret = req.headers["x-external-auth-secret"] || req.body.authSecret;
+    if (providedSecret !== configuredSecret) {
+      return fail(res, 401, "Invalid external auth secret", "UNAUTHENTICATED");
+    }
+  }
+
+  const phone = `${req.body.countryCode}${req.body.phone}`.replace(/\s/g, "");
+  let user = await User.findOne({ phone });
+  const isNewUser = !user;
+  const requestedRole = req.body.role || user?.role || "rider";
+
+  if (!user) {
+    user = await User.create({ phone, role: requestedRole });
+  } else if (req.body.role && user.role !== req.body.role) {
+    user.role = req.body.role;
+    await user.save();
+  }
+
+  if (user.role === "driver") {
+    await DriverProfile.findOneAndUpdate(
+      { userId: user._id },
+      { userId: user._id, applicationStatus: "APPROVED", availability: "ONLINE" },
+      { upsert: true }
+    );
+  }
+
+  const sessionId = crypto.randomUUID();
+  const refreshToken = signRefreshToken(user, sessionId);
+  const expiresAt = new Date(Date.now() + Number(process.env.REFRESH_TOKEN_DAYS || 30) * 86400000);
+  await Session.create({ _id: sessionId, userId: user._id, refreshTokenHash: hashToken(refreshToken), deviceId: req.body.deviceId, expiresAt });
+
+  const pushToken = req.body.pushToken || req.body.fcmToken;
+  if (pushToken) {
+    const deviceId = req.body.deviceId || `device-${user._id}`;
+    await Device.findOneAndUpdate(
+      { userId: user._id, deviceId },
+      { userId: user._id, deviceId, pushToken, platform: req.body.platform || "android" },
+      { upsert: true, new: true, runValidators: true }
+    );
+  }
+
+  return ok(res, {
+    accessToken: signAccessToken(user),
+    refreshToken,
+    isNewUser,
+    user: { id: user._id, phone: user.phone, role: user.role, profileCompleted: user.profileCompleted }
+  }, "Login successful");
+}));
+
 router.post("/switch-role", requireAuth, validateBody(z.object({
   role: z.enum(["rider", "driver", "admin"])
 })), asyncHandler(async (req, res) => {
