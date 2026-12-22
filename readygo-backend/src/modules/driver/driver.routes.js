@@ -331,6 +331,7 @@ router.post("/driver/applications", requireAuth, allowRoles("driver", "admin", "
   return ok(res, {
     applicationId: p._id,
     driverId: req.user._id,
+    fullName: req.user.fullName,
     status: p.applicationStatus,
     applicationStatus: p.applicationStatus,
     city: p.city,
@@ -376,6 +377,13 @@ router.get("/driver/applications/me", requireAuth, allowRoles("driver", "admin",
 router.patch("/driver/applications/me", requireAuth, allowRoles("driver", "admin", "rider"), validateBody(createApplicationSchema), asyncHandler(async (req, res) => {
   const p = await profileFor(req.user);
 
+  const submittedName = String(req.body.fullName || req.body.name || "").trim();
+  if (submittedName.length >= 2) {
+    req.user.fullName = submittedName;
+    req.user.profileCompleted = true;
+    await req.user.save();
+  }
+
   if (req.body.city) p.city = req.body.city;
   const vCat = req.body.vehicleCategory || req.body.category || req.body.vehicle?.category || req.body.vehicle?.vehicleType;
   if (vCat) p.vehicleCategory = vCat;
@@ -407,6 +415,7 @@ router.patch("/driver/applications/me", requireAuth, allowRoles("driver", "admin
   return ok(res, {
     applicationId: p._id,
     driverId: req.user._id,
+    fullName: req.user.fullName,
     status: p.applicationStatus,
     applicationStatus: p.applicationStatus,
     city: p.city,
