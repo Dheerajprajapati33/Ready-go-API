@@ -1,68 +1,62 @@
-import { getApps } from "firebase-admin/app";
-import { getStorage } from "firebase-admin/storage";
-import "./notificationService.js";
+import crypto from "node:crypto";
 
-function getBucket() {
-  if (getApps().length === 0) return null;
-  const bucketName =
-    process.env.FIREBASE_STORAGE_BUCKET ||
-    (process.env.FCM_PROJECT_ID ? `${process.env.FCM_PROJECT_ID}.firebasestorage.app` : null);
-  if (!bucketName) return null;
-  return getStorage().bucket(bucketName);
+function getSigningSecret() {
+  return process.env.UPLOAD_SIGNING_SECRET || process.env.JWT_ACCESS_SECRET || "readygo-upload-secret";
+}
+
+function signPayload(fileKey, expires) {
+  return crypto
+    .createHmac("sha256", getSigningSecret())
+    .update(`${fileKey}:${expires}`)
+    .digest("hex");
+}
+
+export function resolveBaseUrl(req) {
+  if (process.env.PUBLIC_BASE_URL) {
+    return process.env.PUBLIC_BASE_URL.replace(/\/+$/, "");
+  }
+  if (req && req.get("host")) {
+    const proto = req.get("x-forwarded-proto")?.split(",")[0]?.trim() || req.protocol || "https";
+    return `${proto}://${req.get("host")}`;
+  }
+  return "https://ready-go-api-1.onrender.com";
+}
+
+export function getPublicFileUrl(fileKey, req) {
+  if (!fileKey) return null;
+  const baseUrl = resolveBaseUrl(req);
+  const apiPrefix = process.env.API_PREFIX || "/api/v1";
+  return `${baseUrl}${apiPrefix}/uploads/file/${encodeURIComponent(fileKey)}`;
 }
 
 /**
- * Generates a V4 signed PUT upload URL and a signed read URL in Firebase Storage.
- * @param {{ fileKey: string, contentType?: string, expiresInSeconds?: number }} opts
+ * Generates an HMAC-signed HTTPS PUT upload URL and permanent public GET URL.
  */
-export async function createPresignedUpload({ fileKey, contentType = "image/jpeg", expiresInSeconds = 900 }) {
-  const bucket = getBucket();
-  if (!bucket) {
-    throw new Error("Firebase Storage is not configured. Set FCM_PROJECT_ID / FIREBASE_STORAGE_BUCKET.");
-  }
+export function createPresignedUpload({ fileKey, contentType = "image/jpeg", expiresInSeconds = 900, req }) {
+  const baseUrl = resolveBaseUrl(req);
+  const apiPrefix = process.env.API_PREFIX || "/api/v1";
+  const expires = Date.now() + expiresInSeconds * 1000;
+  const signature = signPayload(fileKey, expires);
+  const encodedKey = encodeURIComponent(fileKey);
 
-  const file = bucket.file(fileKey);
-  const expiresAt = Date.now() + expiresInSeconds * 1000;
-
-  const [uploadUrl] = await file.getSignedUrl({
-    version: "v4",
-    action: "write",
-    expires: expiresAt,
-    contentType
-  });
-
-  const [fileUrl] = await file.getSignedUrl({
-    version: "v4",
-    action: "read",
-    expires: Date.now() + 7 * 24 * 60 * 60 * 1000
-  });
+  const uploadUrl = `${baseUrl}${apiPrefix}/uploads/file/${encodedKey}?expires=${expires}&signature=${signature}&contentType=${encodeURIComponent(contentType)}`;
+  const fileUrl = `${baseUrl}${apiPrefix}/uploads/file/${encodedKey}`;
 
   return {
     uploadUrl,
     fileUrl,
-    bucketName: bucket.name
+    expiresInSeconds
   };
 }
 
-/**
- * Generates a fresh 7-day V4 signed read URL for a stored Firebase Storage fileKey.
- * @param {string|null|undefined} fileKey
- * @param {number} [expiresInSeconds]
- */
-export async function getSignedReadUrl(fileKey, expiresInSeconds = 7 * 24 * 60 * 60) {
-  if (!fileKey) return null;
-  const bucket = getBucket();
-  if (!bucket) return null;
+export function verifyUploadSignature({ fileKey, expires, signature }) {
+  if (!fileKey || !expires || !signature) return false;
+  const expNum = Number(expires);
+  if (!Number.isFinite(expNum) || Date.now() > expNum) return false;
 
-  try {
-    const [url] = await bucket.file(fileKey).getSignedUrl({
-      version: "v4",
-      action: "read",
-      expires: Date.now() + expiresInSeconds * 1000
-    });
-    return url;
-  } catch (err) {
-    console.error("[Storage] Failed to generate signed read URL:", err.message);
-    return null;
-  }
+  const expected = signPayload(fileKey, expNum);
+  const sigBuf = Buffer.from(String(signature));
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length) return false;
+  return crypto.timingSafeEqual(sigBuf, expBuf);
 }

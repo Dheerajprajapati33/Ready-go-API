@@ -15,7 +15,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { sendPushNotification } from "../../services/notificationService.js";
-import { getSignedReadUrl } from "../../services/storageService.js";
+import { getPublicFileUrl } from "../../services/storageService.js";
 
 const router = Router();
 const otpLimiter = rateLimit({
@@ -151,7 +151,7 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
     );
   }
 
-  const resolvedAvatarUrl = (await getSignedReadUrl(user.avatarKey)) || user.avatarUrl || null;
+  const resolvedAvatarUrl = user.avatarUrl || getPublicFileUrl(user.avatarKey, req) || null;
 
   return ok(res, {
     accessToken: signAccessToken(user),
@@ -277,7 +277,7 @@ router.post("/otp/verify-external", otpLimiter, validateBody(externalDriverLogin
     );
   }
 
-  const resolvedAvatarUrl = (await getSignedReadUrl(user.avatarKey)) || user.avatarUrl || null;
+  const resolvedAvatarUrl = user.avatarUrl || getPublicFileUrl(user.avatarKey, req) || null;
 
   return ok(res, {
     accessToken: signAccessToken(user),
@@ -310,7 +310,7 @@ router.post("/otp/verify-external", otpLimiter, validateBody(externalDriverLogin
  */
 router.get("/me", requireAuth, asyncHandler(async (req, res) => {
   const profile = await DriverProfile.findOne({ userId: req.user._id });
-  const resolvedAvatarUrl = (await getSignedReadUrl(req.user.avatarKey)) || req.user.avatarUrl || null;
+  const resolvedAvatarUrl = req.user.avatarUrl || getPublicFileUrl(req.user.avatarKey, req) || null;
   return ok(res, {
     user: {
       id: req.user._id,
