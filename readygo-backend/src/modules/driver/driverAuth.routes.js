@@ -15,6 +15,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { sendPushNotification } from "../../services/notificationService.js";
+import { getSignedReadUrl } from "../../services/storageService.js";
 
 const router = Router();
 const otpLimiter = rateLimit({
@@ -150,6 +151,8 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
     );
   }
 
+  const resolvedAvatarUrl = (await getSignedReadUrl(user.avatarKey)) || user.avatarUrl || null;
+
   return ok(res, {
     accessToken: signAccessToken(user),
     refreshToken,
@@ -159,6 +162,8 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
       id: user._id,
       phone: user.phone,
       fullName: user.fullName || "Driver Partner",
+      avatarUrl: resolvedAvatarUrl,
+      avatarKey: user.avatarKey || null,
       role: user.role,
       profileCompleted: user.profileCompleted
     },
@@ -176,6 +181,8 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
 const externalDriverLoginSchema = z.object({
   countryCode: z.string().min(1).max(5).default("+91"),
   phone: z.string().min(7).max(15),
+  intent: z.enum(["signup", "signin"]).optional(),
+  purpose: z.enum(["login", "registration", "signup", "signin"]).optional(),
   deviceId: z.string().max(120).optional(),
   pushToken: z.string().optional(),
   fcmToken: z.string().optional(),
@@ -198,15 +205,33 @@ router.post("/otp/verify-external", otpLimiter, validateBody(externalDriverLogin
     }
   }
 
-  const phone = `${req.body.countryCode}${req.body.phone}`.replace(/\s/g, "");
+  const phone = `${req.body.countryCode}${req.body.phone}`.replace(/[^\d+]/g, "");
+  const rawIntent = (req.body.intent || req.body.purpose || "").toLowerCase();
+  const isSignup = rawIntent === "signup" || rawIntent === "registration";
+  const isSignin = rawIntent === "signin" || rawIntent === "login";
+
   let user = await User.findOne({ phone });
+  if (user && isSignup) {
+    return fail(res, 409, "Account already exists with this mobile number. Please Sign In.", "ACCOUNT_ALREADY_EXISTS");
+  }
+  if (!user && isSignin) {
+    return fail(res, 404, "No account found with this mobile number. Please Sign Up first.", "ACCOUNT_NOT_FOUND");
+  }
+
   const isNewUser = !user;
 
   if (!user) {
-    user = await User.create({
-      phone,
-      role: "driver"
-    });
+    try {
+      user = await User.create({
+        phone,
+        role: "driver"
+      });
+    } catch (err) {
+      if (err?.code === 11000) {
+        return fail(res, 409, "Account already exists with this mobile number. Please Sign In.", "ACCOUNT_ALREADY_EXISTS");
+      }
+      throw err;
+    }
   } else if (user.role !== "driver") {
     user.role = "driver";
     await user.save();
@@ -252,6 +277,8 @@ router.post("/otp/verify-external", otpLimiter, validateBody(externalDriverLogin
     );
   }
 
+  const resolvedAvatarUrl = (await getSignedReadUrl(user.avatarKey)) || user.avatarUrl || null;
+
   return ok(res, {
     accessToken: signAccessToken(user),
     refreshToken,
@@ -261,6 +288,8 @@ router.post("/otp/verify-external", otpLimiter, validateBody(externalDriverLogin
       id: user._id,
       phone: user.phone,
       fullName: user.fullName || "Driver Partner",
+      avatarUrl: resolvedAvatarUrl,
+      avatarKey: user.avatarKey || null,
       role: user.role,
       profileCompleted: user.profileCompleted
     },
@@ -281,11 +310,14 @@ router.post("/otp/verify-external", otpLimiter, validateBody(externalDriverLogin
  */
 router.get("/me", requireAuth, asyncHandler(async (req, res) => {
   const profile = await DriverProfile.findOne({ userId: req.user._id });
+  const resolvedAvatarUrl = (await getSignedReadUrl(req.user.avatarKey)) || req.user.avatarUrl || null;
   return ok(res, {
     user: {
       id: req.user._id,
       phone: req.user.phone,
       fullName: req.user.fullName || "Driver Partner",
+      avatarUrl: resolvedAvatarUrl,
+      avatarKey: req.user.avatarKey || null,
       role: req.user.role,
       profileCompleted: req.user.profileCompleted
     },

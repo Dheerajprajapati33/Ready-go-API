@@ -69,6 +69,8 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
 const externalLoginSchema = z.object({
   countryCode: z.string().min(1).max(5).default("+91"),
   phone: z.string().min(7).max(15),
+  intent: z.enum(["signup", "signin"]).optional(),
+  purpose: z.enum(["login", "registration", "signup", "signin"]).optional(),
   deviceId: z.string().max(120).optional(),
   role: z.enum(["rider", "driver", "admin"]).optional(),
   verificationToken: z.string().optional(),
@@ -87,13 +89,31 @@ router.post("/otp/verify-external", otpLimiter, validateBody(externalLoginSchema
     }
   }
 
-  const phone = `${req.body.countryCode}${req.body.phone}`.replace(/\s/g, "");
+  const phone = `${req.body.countryCode}${req.body.phone}`.replace(/[^\d+]/g, "");
+  const rawIntent = (req.body.intent || req.body.purpose || "").toLowerCase();
+  const isSignup = rawIntent === "signup" || rawIntent === "registration";
+  const isSignin = rawIntent === "signin" || rawIntent === "login";
+
   let user = await User.findOne({ phone });
+  if (user && isSignup) {
+    return fail(res, 409, "Account already exists with this mobile number. Please Sign In.", "ACCOUNT_ALREADY_EXISTS");
+  }
+  if (!user && isSignin) {
+    return fail(res, 404, "No account found with this mobile number. Please Sign Up first.", "ACCOUNT_NOT_FOUND");
+  }
+
   const isNewUser = !user;
   const requestedRole = req.body.role || user?.role || "rider";
 
   if (!user) {
-    user = await User.create({ phone, role: requestedRole });
+    try {
+      user = await User.create({ phone, role: requestedRole });
+    } catch (err) {
+      if (err?.code === 11000) {
+        return fail(res, 409, "Account already exists with this mobile number. Please Sign In.", "ACCOUNT_ALREADY_EXISTS");
+      }
+      throw err;
+    }
   } else if (req.body.role && user.role !== req.body.role) {
     user.role = req.body.role;
     await user.save();

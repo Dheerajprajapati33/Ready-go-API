@@ -12,6 +12,7 @@ import { validateBody } from "../../middleware/validate.js";
 import { ok, fail } from "../../utils/apiResponse.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
 import { sendPushNotification } from "../../services/notificationService.js";
+import { getSignedReadUrl } from "../../services/storageService.js";
 import { emitRideStatus, emitDriverAssigned, emitRideLocation } from "../../services/socketService.js";
 import driverAuthRoutes from "./driverAuth.routes.js";
 const router=Router();
@@ -113,14 +114,40 @@ router.post("/driver/location",requireAuth,allowRoles("driver","admin","rider"),
 router.post("/driver/heartbeat",requireAuth,allowRoles("driver","admin","rider"),(req,res)=>ok(res,{alive:true,receivedAt:new Date().toISOString()}));
 router.get("/driver/profile",requireAuth,allowRoles("driver","admin","rider"),asyncHandler(async(req,res)=>{
   const p=await profileFor(req.user);
-  return ok(res,{id:req.user._id,phone:req.user.phone,fullName:req.user.fullName,applicationStatus:p.applicationStatus,availability:p.availability,averageRating:p.averageRating,totalRatings:p.totalRatings});
+  const avatarUrl = (await getSignedReadUrl(req.user.avatarKey)) || req.user.avatarUrl || null;
+  return ok(res,{
+    id:req.user._id,
+    phone:req.user.phone,
+    fullName:req.user.fullName,
+    email:req.user.email || null,
+    avatarUrl,
+    avatarKey:req.user.avatarKey || null,
+    profileCompleted:req.user.profileCompleted,
+    applicationStatus:p.applicationStatus,
+    availability:p.availability,
+    averageRating:p.averageRating,
+    totalRatings:p.totalRatings
+  });
 }));
 router.patch("/driver/profile", requireAuth, allowRoles("driver", "admin", "rider"), validateBody(z.object({
   fullName: z.string().trim().min(2).max(100).optional(),
   email: z.string().email().optional(),
-  avatarUrl: z.string().url().optional()
+  avatarUrl: z.string().url().optional(),
+  avatarKey: z.string().trim().min(1).max(500).optional(),
+  fileKey: z.string().trim().min(1).max(500).optional()
 })), asyncHandler(async (req, res) => {
-  Object.assign(req.user, req.body);
+  const { fileKey, avatarKey, avatarUrl, ...profileFields } = req.body;
+  Object.assign(req.user, profileFields);
+
+  const resolvedKey = avatarKey || fileKey;
+  if (resolvedKey) {
+    req.user.avatarKey = resolvedKey;
+    const signedUrl = await getSignedReadUrl(resolvedKey);
+    req.user.avatarUrl = avatarUrl || signedUrl || req.user.avatarUrl;
+  } else if (avatarUrl) {
+    req.user.avatarUrl = avatarUrl;
+  }
+
   req.user.profileCompleted = Boolean(req.user.fullName);
   await req.user.save();
 
@@ -137,6 +164,8 @@ router.patch("/driver/profile", requireAuth, allowRoles("driver", "admin", "ride
     phone: req.user.phone,
     fullName: req.user.fullName,
     email: req.user.email,
+    avatarUrl: req.user.avatarUrl || null,
+    avatarKey: req.user.avatarKey || null,
     profileCompleted: req.user.profileCompleted
   }, "Driver profile updated");
 }));

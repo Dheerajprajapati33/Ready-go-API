@@ -5,6 +5,7 @@ const UserSchema = new mongoose.Schema({
   fullName: { type: String, trim: true, maxlength: 100 },
   email: { type: String, lowercase: true, trim: true },
   avatarUrl: String,
+  avatarKey: String,
   referralCode: String,
   referredBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
   preferences: {
