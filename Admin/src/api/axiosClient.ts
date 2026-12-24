@@ -1,7 +1,7 @@
 import axios from 'axios';
 
-export const API_BASE_URL = 'https://bouncy-ember-enlisted.ngrok-free.dev/api/v1';
-export const SOCKET_URL = 'http://localhost:5000';
+export const API_BASE_URL = 'https://ready-go-api-1.onrender.com/api/v1';
+export const SOCKET_URL = 'https://ready-go-api-1.onrender.com';
 
 const axiosClient = axios.create({
   baseURL: API_BASE_URL,

@@ -11,6 +11,8 @@ import Promo from "../../models/Promo.js";
 import DriverDocument from "../../models/DriverDocument.js";
 import FareRule from "../../models/FareRule.js";
 import SafetyEvent from "../../models/SafetyEvent.js";
+import DriverWallet from "../../models/DriverWallet.js";
+import WalletTransaction from "../../models/WalletTransaction.js";
 import { handlePaymentReconciliation } from "../payments/payments.routes.js";
 import { emitRideStatus, emitDriverAssigned } from "../../services/socketService.js";
 const router=Router();
@@ -618,6 +620,153 @@ router.get("/admin/fare-rules", requireAuth, allowRoles("admin", "finance"), asy
     rules = await FareRule.insertMany(defaults);
   }
   return ok(res, rules, "Fare rules retrieved successfully");
+}));
+
+router.get("/admin/drivers/:driverId/history", requireAuth, allowRoles("admin", "safety", "finance"), asyncHandler(async (req, res) => {
+  const { driverId } = req.params;
+  if (!mongoose.isValidObjectId(driverId)) {
+    return fail(res, 400, "Invalid driver ID", "BAD_REQUEST");
+  }
+
+  let profile = await DriverProfile.findOne({ userId: driverId }).lean();
+  let user = await User.findById(driverId).select("fullName phone email avatarUrl role").lean();
+
+  if (!user && !profile) {
+    profile = await DriverProfile.findById(driverId).lean();
+    if (profile?.userId) {
+      user = await User.findById(profile.userId).select("fullName phone email avatarUrl role").lean();
+    }
+  }
+
+  if (!user && !profile) {
+    return fail(res, 404, "Driver not found", "NOT_FOUND");
+  }
+
+  const targetUserId = user?._id || profile.userId;
+
+  // Parse month=YYYY-MM (defaults to current UTC month)
+  const now = new Date();
+  const requestedMonth = typeof req.query.month === "string" && /^\d{4}-\d{2}$/.test(req.query.month.trim())
+    ? req.query.month.trim()
+    : `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+
+  const [yearStr, monthStr] = requestedMonth.split("-");
+  const year = Number(yearStr);
+  const monthIdx = Number(monthStr) - 1;
+  const startDate = new Date(Date.UTC(year, monthIdx, 1, 0, 0, 0, 0));
+  const endDate = new Date(Date.UTC(year, monthIdx + 1, 1, 0, 0, 0, 0));
+
+  const [rides, walletTransactions, wallet] = await Promise.all([
+    Ride.find({
+      driverId: targetUserId,
+      createdAt: { $gte: startDate, $lt: endDate }
+    })
+      .populate("riderId", "fullName phone")
+      .sort({ createdAt: -1 })
+      .lean(),
+    WalletTransaction.find({
+      driverId: targetUserId,
+      createdAt: { $gte: startDate, $lt: endDate }
+    })
+      .sort({ createdAt: -1 })
+      .lean(),
+    DriverWallet.findOne({ driverId: targetUserId }).lean()
+  ]);
+
+  let rideIncomePaise = 0;
+  let cashIncomePaise = 0;
+  let onlineIncomePaise = 0;
+  let completedTrips = 0;
+  let cancelledTrips = 0;
+  const categoryMap = new Map();
+
+  const formattedRides = rides.map((r) => {
+    const farePaise = r.fareBreakdown?.totalPaise || 0;
+    const isCompleted = r.status === "COMPLETED";
+    const isCancelled = String(r.status || "").startsWith("CANCELLED");
+
+    if (isCompleted) {
+      completedTrips += 1;
+      rideIncomePaise += farePaise;
+      if ((r.paymentMethodId || "cash").toLowerCase() === "cash") {
+        cashIncomePaise += farePaise;
+      } else {
+        onlineIncomePaise += farePaise;
+      }
+
+      const cat = r.categoryId || "moto";
+      const prev = categoryMap.get(cat) || { categoryId: cat, ridesCount: 0, incomePaise: 0 };
+      prev.ridesCount += 1;
+      prev.incomePaise += farePaise;
+      categoryMap.set(cat, prev);
+    } else if (isCancelled) {
+      cancelledTrips += 1;
+    }
+
+    return {
+      id: r._id,
+      status: r.status,
+      categoryId: r.categoryId || "moto",
+      pickup: r.pickup || null,
+      dropoff: r.dropoff || null,
+      paymentMethodId: r.paymentMethodId || "cash",
+      farePaise,
+      riderName: r.riderId?.fullName || "Rider",
+      riderPhone: r.riderId?.phone || "",
+      createdAt: r.createdAt,
+      completedAt: r.completedAt || null
+    };
+  });
+
+  const bonusCategories = new Set(["SURGE_BONUS", "INCENTIVE", "REFERRAL_BONUS", "ADJUSTMENT"]);
+  let bonusIncomePaise = 0;
+  const walletSourceMap = new Map();
+
+  for (const tx of walletTransactions) {
+    if (tx.type === "CREDIT" && bonusCategories.has(tx.category)) {
+      bonusIncomePaise += tx.amountPaise || 0;
+      const prev = walletSourceMap.get(tx.category) || { category: tx.category, count: 0, amountPaise: 0 };
+      prev.count += 1;
+      prev.amountPaise += tx.amountPaise || 0;
+      walletSourceMap.set(tx.category, prev);
+    }
+  }
+
+  const totalIncomePaise = rideIncomePaise + bonusIncomePaise;
+
+  return ok(res, {
+    month: requestedMonth,
+    driver: {
+      id: targetUserId,
+      profileId: profile?._id || null,
+      fullName: user?.fullName || "Driver Partner",
+      phone: user?.phone || "N/A",
+      email: user?.email || null,
+      avatarUrl: user?.avatarUrl || null,
+      city: profile?.city || "Not Specified",
+      vehicleCategory: profile?.vehicleCategory || "moto",
+      vehicle: profile?.vehicle || {},
+      applicationStatus: profile?.applicationStatus || "PENDING",
+      availability: profile?.availability || "OFFLINE",
+      averageRating: profile?.averageRating || 0,
+      totalRatings: profile?.totalRatings || 0,
+      availableWalletBalancePaise: wallet?.availableBalancePaise ?? 0
+    },
+    summary: {
+      totalIncomePaise,
+      rideIncomePaise,
+      bonusIncomePaise,
+      cashIncomePaise,
+      onlineIncomePaise,
+      totalTrips: rides.length,
+      completedTrips,
+      cancelledTrips,
+      byVehicleCategory: Array.from(categoryMap.values()),
+      byWalletCategory: Array.from(walletSourceMap.values())
+    },
+    rides: formattedRides,
+    walletTransactions
+  }, "Driver monthly history retrieved");
 }));
 
 export default router;

@@ -28,6 +28,9 @@ export const verifyDriverDocument = (
 export const getDriverDocuments = (params?: { driverId?: string; documentType?: string; status?: string }) =>
   axiosClient.get('/admin/documents', { params });
 
+export const getDriverHistory = (driverId: string, params?: { month?: string }) =>
+  axiosClient.get(`/admin/drivers/${driverId}/history`, { params });
+
 // Rides & Dispatch Operations API
 export const getAdminRides = (params?: {
   status?: string;
