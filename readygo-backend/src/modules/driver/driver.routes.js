@@ -800,7 +800,7 @@ router.post("/driver/offers/:offerId/reject", requireAuth, allowRoles("driver", 
   }, "Offer rejected");
 }));
 
-router.post("/driver/rides/:rideId/arrived", requireAuth, allowRoles("driver", "admin", "rider"), asyncHandler(async (req, res) => {
+router.post("/driver/rides/:rideId/arrived", requireAuth, allowRoles("driver", "admin"), asyncHandler(async (req, res) => {
   let ride = null;
   if (mongoose.isValidObjectId(req.params.rideId)) {
     ride = await Ride.findById(req.params.rideId);
@@ -850,7 +850,17 @@ router.post("/driver/rides/:rideId/arrived", requireAuth, allowRoles("driver", "
   return ok(res, ride, "Driver arrived at pickup location");
 }));
 
-router.post("/driver/rides/:rideId/start", requireAuth, allowRoles("driver", "admin", "rider"), asyncHandler(async (req, res) => {
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const rad = (x) => (x * Math.PI) / 180;
+  const dLat = rad(lat2 - lat1);
+  const dLon = rad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+router.post("/driver/rides/:rideId/start", requireAuth, allowRoles("driver", "admin"), asyncHandler(async (req, res) => {
   let ride = null;
   if (mongoose.isValidObjectId(req.params.rideId)) {
     ride = await Ride.findById(req.params.rideId);
@@ -867,6 +877,30 @@ router.post("/driver/rides/:rideId/start", requireAuth, allowRoles("driver", "ad
   if (["COMPLETED", "CANCELLED_BY_RIDER", "CANCELLED_BY_DRIVER"].includes(ride.status)) {
     return fail(res, 409, "Ride is already terminal", "STATE_CONFLICT");
   }
+  if (ride.status !== "DRIVER_ARRIVED") {
+    return fail(res, 409, "Driver must arrive at pickup location before starting the ride", "DRIVER_NOT_ARRIVED");
+  }
+
+  const profile = await DriverProfile.findOne({ userId: req.user._id }).lean();
+  const driverLat = req.body?.latitude ?? profile?.lastLocation?.latitude;
+  const driverLon = req.body?.longitude ?? profile?.lastLocation?.longitude;
+  const pickupLat = ride.pickup?.latitude;
+  const pickupLon = ride.pickup?.longitude;
+
+  if (
+    typeof driverLat === "number" &&
+    typeof driverLon === "number" &&
+    typeof pickupLat === "number" &&
+    typeof pickupLon === "number"
+  ) {
+    const distanceMeters = haversineMeters(driverLat, driverLon, pickupLat, pickupLon);
+    if (distanceMeters > 500) {
+      return fail(res, 400, "Driver is too far from the pickup location to start the ride", "TOO_FAR_FROM_PICKUP", {
+        distanceMeters: Math.round(distanceMeters),
+        maxAllowedMeters: 500
+      });
+    }
+  }
 
   ride.status = "IN_PROGRESS";
   ride.startedAt = new Date();
@@ -875,7 +909,7 @@ router.post("/driver/rides/:rideId/start", requireAuth, allowRoles("driver", "ad
   return ok(res, ride, "Ride started");
 }));
 
-router.post("/driver/rides/:rideId/complete", requireAuth, allowRoles("driver", "admin", "rider"), asyncHandler(async (req, res) => {
+router.post("/driver/rides/:rideId/complete", requireAuth, allowRoles("driver", "admin"), asyncHandler(async (req, res) => {
   let ride = null;
   if (mongoose.isValidObjectId(req.params.rideId)) {
     ride = await Ride.findById(req.params.rideId);

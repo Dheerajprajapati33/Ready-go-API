@@ -257,21 +257,49 @@ router.post("/rider/wallet/topups", requireAuth, validateBody(z.object({
   amount: z.union([z.number(), z.string()]).optional(),
   amountPaise: z.number().optional()
 }).passthrough()), asyncHandler(async (req, res) => {
-  const amountPaise = req.body.amountPaise || (req.body.amount ? Math.round(Number(req.body.amount) * 100) : 50000);
+  const amountPaise = req.body.amountPaise ? Math.round(Number(req.body.amountPaise)) : (req.body.amount ? Math.round(Number(req.body.amount) * 100) : 0);
+  if (!Number.isFinite(amountPaise) || amountPaise <= 0) {
+    return fail(res, 400, "Valid positive amount or amountPaise is required", "BAD_REQUEST");
+  }
+
+  if (isRazorpayConfigured()) {
+    return fail(
+      res,
+      400,
+      "Direct wallet top-up is disabled. Create an intent via POST /payments/intents (purpose: WALLET_TOPUP) and verify via POST /payments/verify.",
+      "PAYMENT_VERIFICATION_REQUIRED"
+    );
+  }
+
   const payment = await Payment.create({
     userId: req.user._id,
     purpose: "WALLET_TOPUP",
     amountPaise,
     currency: "INR",
+    provider: "mock",
     status: "SUCCEEDED"
   });
+
+  const [topups, walletRides] = await Promise.all([
+    Payment.aggregate([
+      { $match: { userId: req.user._id, purpose: "WALLET_TOPUP", status: "SUCCEEDED" } },
+      { $group: { _id: null, total: { $sum: "$amountPaise" } } }
+    ]),
+    Payment.aggregate([
+      { $match: { userId: req.user._id, purpose: "RIDE_PAYMENT", paymentMethodId: "wallet", status: "SUCCEEDED" } },
+      { $group: { _id: null, total: { $sum: "$amountPaise" } } }
+    ])
+  ]);
+  const newBalancePaise = Math.max(0, (topups[0]?.total || 0) - (walletRides[0]?.total || 0));
+
   return ok(res, {
     paymentId: payment._id,
     status: "SUCCEEDED",
     amountPaise,
     amount: amountPaise / 100,
     currency: "INR",
-    newBalance: 2500 + (amountPaise / 100)
+    newBalancePaise,
+    newBalance: newBalancePaise / 100
   }, "Wallet top-up successful", 201);
 }));
 

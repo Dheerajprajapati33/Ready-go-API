@@ -11,7 +11,7 @@ const DriverWalletSchema = new mongoose.Schema({
   availableBalancePaise: {
     type: Number,
     required: true,
-    default: 483250, // Default seed balance ₹4,832.50 for seamless testing
+    default: 0,
     min: 0,
   },
   currency: {
@@ -19,7 +19,7 @@ const DriverWalletSchema = new mongoose.Schema({
     default: "INR",
   },
   lastCredited: {
-    amountPaise: { type: Number, default: 30650 },
+    amountPaise: { type: Number, default: 0 },
     type: { type: String, default: "TRIP_PAYOUT" },
     createdAt: { type: Date, default: Date.now },
   },
