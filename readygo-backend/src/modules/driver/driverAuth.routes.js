@@ -24,6 +24,12 @@ const otpLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false
 });
+const verifyExternalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: process.env.NODE_ENV === "development" ? 100 : 15,
+  standardHeaders: true,
+  legacyHeaders: false
+});
 
 const sendSchema = z.object({
   countryCode: z.string().min(1).max(5),
@@ -201,17 +207,20 @@ const externalDriverLoginSchema = z.object({
  * POST /api/v1/driver/auth/otp/verify-external
  * Exchanges an externally verified OTP login for backend JWT accessToken & refreshToken
  */
-router.post("/otp/verify-external", otpLimiter, validateBody(externalDriverLoginSchema), asyncHandler(async (req, res) => {
+router.post("/otp/verify-external", verifyExternalLimiter, validateBody(externalDriverLoginSchema), asyncHandler(async (req, res) => {
   const configuredSecret = process.env.EXTERNAL_AUTH_SECRET;
   if (configuredSecret) {
     const providedSecret = req.headers["x-external-auth-secret"] || req.body.authSecret;
     if (providedSecret !== configuredSecret) {
+      console.warn(`[DriverAuth][verify-external] Invalid external auth secret from ip=${req.ip}`);
       return fail(res, 401, "Invalid external auth secret", "UNAUTHENTICATED");
     }
   }
 
   const phone = `${req.body.countryCode}${req.body.phone}`.replace(/[^\d+]/g, "");
+  const maskedPhone = phone.length > 4 ? `${"*".repeat(phone.length - 4)}${phone.slice(-4)}` : phone;
   const rawIntent = (req.body.intent || req.body.purpose || "").toLowerCase();
+  console.log(`[DriverAuth][verify-external] ip=${req.ip} phone=${maskedPhone} intent=${rawIntent || "none"} hasToken=${Boolean(req.body.verificationToken)} hasSession=${Boolean(req.body.otpSessionId)}`);
   const isSignup = rawIntent === "signup" || rawIntent === "registration";
   const isSignin = rawIntent === "signin" || rawIntent === "login";
 

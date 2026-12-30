@@ -1233,10 +1233,11 @@ router.get("/driver/profile/stats", requireAuth, allowRoles("driver", "admin", "
   const p = await profileFor(req.user);
   return ok(res, { totalTrips, averageRating: p.averageRating, totalRatings: p.totalRatings });
 }));
-router.get("/drivers/nearby", asyncHandler(async (req, res) => {
+router.get("/drivers/nearby", requireAuth, allowRoles("rider"), asyncHandler(async (req, res) => {
   const lat = parseFloat(req.query.latitude);
   const lon = parseFloat(req.query.longitude);
-  const radiusKm = parseFloat(req.query.radiusKm) || 5;
+  const requestedRadius = parseFloat(req.query.radiusKm);
+  const radiusKm = Math.min(5, Math.max(0.1, Number.isFinite(requestedRadius) && requestedRadius > 0 ? requestedRadius : 5));
   const category = req.query.category;
 
   if (isNaN(lat) || isNaN(lon)) {
@@ -1257,23 +1258,24 @@ router.get("/drivers/nearby", asyncHandler(async (req, res) => {
   };
   if (category) query.vehicleCategory = category;
 
-  const onlineDrivers = await DriverProfile.find(query).populate("userId", "fullName phone avatarUrl");
+  const onlineDrivers = await DriverProfile.find(query);
 
-  let nearby = onlineDrivers.map(d => {
-    const dist = calcDist(lat, lon, d.lastLocation.latitude, d.lastLocation.longitude);
-    return {
-      driverId: d.userId?._id || d._id,
-      name: d.userId?.fullName || "Driver",
-      phone: d.userId?.phone,
-      vehicleCategory: d.vehicleCategory || "moto",
-      latitude: d.lastLocation.latitude,
-      longitude: d.lastLocation.longitude,
-      bearing: d.lastLocation.heading || 0,
-      rating: d.averageRating || 4.8,
-      distanceKm: Number(dist.toFixed(2)),
-      etaMinutes: Math.max(1, Math.round(dist * 3))
-    };
-  }).filter(d => d.distanceKm <= radiusKm);
+  const nearby = onlineDrivers
+    .map(d => {
+      const dist = calcDist(lat, lon, d.lastLocation.latitude, d.lastLocation.longitude);
+      return {
+        dist,
+        item: {
+          vehicleCategory: d.vehicle?.category || d.vehicle?.vehicleType || d.vehicleCategory || "moto",
+          latitude: Number(d.lastLocation.latitude.toFixed(3)),
+          longitude: Number(d.lastLocation.longitude.toFixed(3)),
+          bearing: d.lastLocation.heading || 0,
+          etaMinutes: Math.max(1, Math.round(dist * 3))
+        }
+      };
+    })
+    .filter(entry => entry.dist <= radiusKm)
+    .map(entry => entry.item);
 
   return ok(res, { count: nearby.length, drivers: nearby }, "Nearby drivers retrieved");
 }));

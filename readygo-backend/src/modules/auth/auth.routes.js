@@ -18,6 +18,12 @@ import { sendPushNotification } from "../../services/notificationService.js";
 
 const router = Router();
 const otpLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
+const verifyExternalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: process.env.NODE_ENV === "development" ? 100 : 15,
+  standardHeaders: true,
+  legacyHeaders: false
+});
 const sendSchema = z.object({ countryCode: z.string().min(1).max(5), phone: z.string().min(7).max(15), purpose: z.enum(["login", "registration"]).default("login") });
 const verifySchema = sendSchema.extend({ otp: z.string().length(6), deviceId: z.string().max(120).optional(), role: z.enum(["rider", "driver", "admin"]).optional() });
 
@@ -80,17 +86,20 @@ const externalLoginSchema = z.object({
   platform: z.enum(["android", "ios", "web"]).optional()
 }).passthrough();
 
-router.post("/otp/verify-external", otpLimiter, validateBody(externalLoginSchema), asyncHandler(async (req, res) => {
+router.post("/otp/verify-external", verifyExternalLimiter, validateBody(externalLoginSchema), asyncHandler(async (req, res) => {
   const configuredSecret = process.env.EXTERNAL_AUTH_SECRET;
   if (configuredSecret) {
     const providedSecret = req.headers["x-external-auth-secret"] || req.body.authSecret;
     if (providedSecret !== configuredSecret) {
+      console.warn(`[Auth][verify-external] Invalid external auth secret from ip=${req.ip}`);
       return fail(res, 401, "Invalid external auth secret", "UNAUTHENTICATED");
     }
   }
 
   const phone = `${req.body.countryCode}${req.body.phone}`.replace(/[^\d+]/g, "");
+  const maskedPhone = phone.length > 4 ? `${"*".repeat(phone.length - 4)}${phone.slice(-4)}` : phone;
   const rawIntent = (req.body.intent || req.body.purpose || "").toLowerCase();
+  console.log(`[Auth][verify-external] ip=${req.ip} phone=${maskedPhone} intent=${rawIntent || "none"} hasToken=${Boolean(req.body.verificationToken)} hasSession=${Boolean(req.body.otpSessionId)}`);
   const isSignup = rawIntent === "signup" || rawIntent === "registration";
   const isSignin = rawIntent === "signin" || rawIntent === "login";
 
