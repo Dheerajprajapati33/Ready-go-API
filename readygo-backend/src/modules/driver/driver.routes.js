@@ -14,6 +14,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { sendPushNotification } from "../../services/notificationService.js";
 import { getPublicFileUrl } from "../../services/storageService.js";
 import { emitRideStatus, emitDriverAssigned, emitRideLocation } from "../../services/socketService.js";
+import { isDriverVehicleEligible } from "../../services/rideMatchingService.js";
 import driverAuthRoutes from "./driverAuth.routes.js";
 const router=Router();
 router.use("/driver/auth", driverAuthRoutes);
@@ -532,7 +533,7 @@ const handleGetRequirements = asyncHandler(async (req, res) => {
     vehicleGuidelines: {
       minYear: 2012,
       maxAgeYears: 12,
-      allowedCategories: ["moto", "auto", "car_economy", "car_premium", "delivery"],
+      allowedCategories: ["moto", "auto", "e_rickshaw", "car_economy", "car_premium", "delivery"],
       commercialPermitRequired: vehicleCategory === "car_economy" || vehicleCategory === "car_premium"
     },
     eligibilityCriteria: {
@@ -629,7 +630,11 @@ const handleUpdateVehicle = asyncHandler(async (req, res) => {
 
   const regNo = req.body.registrationNumber || req.body.plateNumber || p.vehicle?.registrationNumber || p.vehicle?.plateNumber || "DL 01 AB 1234";
   const cat = req.body.vehicleType || req.body.vehicleCategory || req.body.category || p.vehicle?.category || p.vehicleCategory || "CAR";
-  const defaultModel = cat.toUpperCase() === "CAR" ? "Maruti Swift / WagonR" : (cat.toUpperCase() === "AUTO" ? "Bajaj Compact 4S" : "Hero Splendor / Honda Activa");
+  const defaultModel = cat.toUpperCase() === "CAR" || cat.toLowerCase().startsWith("car_")
+    ? "Maruti Swift / WagonR"
+    : (cat.toUpperCase() === "AUTO"
+      ? "Bajaj Compact 4S"
+      : (cat.toLowerCase() === "e_rickshaw" ? "Mahindra Treo / E-Rickshaw" : "Hero Splendor / Honda Activa"));
   const model = req.body.model || (p.vehicle?.model && !p.vehicle.model.includes("Hero") ? p.vehicle.model : defaultModel);
   const regStatus = req.body.registrationStatus || p.vehicle?.registrationStatus || "VERIFIED";
 
@@ -707,21 +712,37 @@ router.get("/driver/compliance", requireAuth, allowRoles("driver", "admin", "rid
 // --- Driver Offers & Ride Lifecycle APIs ---
 
 router.get("/driver/offers", requireAuth, allowRoles("driver", "admin"), asyncHandler(async (req, res) => {
+  const p = await profileFor(req.user);
+  if (p.availability !== "ONLINE" || p.applicationStatus !== "APPROVED") {
+    return ok(res, { items: [], count: 0 }, "Available driver offers");
+  }
+
+  const activeRide = await Ride.findOne({
+    driverId: req.user._id,
+    status: { $in: ["DRIVER_ASSIGNED", "DRIVER_ARRIVED", "IN_PROGRESS"] }
+  }).select("_id");
+  if (activeRide) {
+    return ok(res, { items: [], count: 0 }, "Available driver offers");
+  }
+
   const pendingRides = await Ride.find({ status: { $in: ["SEARCHING_DRIVER", "REQUESTED"] } })
     .sort({ createdAt: -1 })
-    .limit(10);
+    .limit(50);
 
-  const items = pendingRides.map(r => ({
-    offerId: r._id,
-    rideId: r._id,
-    categoryId: r.categoryId,
-    pickup: r.pickup,
-    dropoff: r.dropoff,
-    farePaise: r.fareBreakdown?.totalPaise || 5000,
-    fareAmount: ((r.fareBreakdown?.totalPaise || 5000) / 100),
-    status: r.status,
-    createdAt: r.createdAt
-  }));
+  const items = pendingRides
+    .filter(r => isDriverVehicleEligible(p, r.categoryId))
+    .slice(0, 10)
+    .map(r => ({
+      offerId: r._id,
+      rideId: r._id,
+      categoryId: r.categoryId,
+      pickup: r.pickup,
+      dropoff: r.dropoff,
+      farePaise: r.fareBreakdown?.totalPaise || 5000,
+      fareAmount: ((r.fareBreakdown?.totalPaise || 5000) / 100),
+      status: r.status,
+      createdAt: r.createdAt
+    }));
 
   return ok(res, { items, count: items.length }, "Available driver offers");
 }));
@@ -738,6 +759,9 @@ const handleAcceptOffer = asyncHandler(async (req, res) => {
   const p = await profileFor(req.user);
 
   if (ride) {
+    if (!isDriverVehicleEligible(p, ride.categoryId)) {
+      return fail(res, 403, "Your registered vehicle is not eligible for this ride category", "VEHICLE_MISMATCH");
+    }
     if (ride.driverId && String(ride.driverId) !== String(req.user._id)) {
       return fail(res, 409, "Ride has already been accepted by another driver", "ALREADY_ACCEPTED");
     }

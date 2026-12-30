@@ -15,6 +15,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { emitRideStatus, emitDriverOffer } from "../../services/socketService.js";
 import Notification from "../../models/Notification.js";
 import { sendPushNotification } from "../../services/notificationService.js";
+import { findEligibleDriversForRide } from "../../services/rideMatchingService.js";
 const router=Router();
 router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
   quoteId: z.string().optional(),
@@ -66,15 +67,17 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
   });
 
   emitRideStatus(ride._id, ride.status);
-  DriverProfile.find({ availability: "ONLINE" }).limit(10).then(drivers => {
-    console.log(`[Ride Dispatch] Found ${drivers.length} online driver(s) for ride ${ride._id}. Dispatching socket offers & push notifications...`);
+  findEligibleDriversForRide(ride, { limit: 10 }).then(eligibleDrivers => {
+    console.log(`[Ride Dispatch] Found ${eligibleDrivers.length} eligible driver(s) for ride ${ride._id} (${categoryId}).`);
+    if (eligibleDrivers.length === 0) return;
+
     const fareAmount = Math.round((total || 5000) / 100);
     const pickupAddr = pickup?.address || "Pickup Location";
     const dropoffAddr = dropoff?.address || "Destination";
 
-    drivers.forEach(d => {
+    eligibleDrivers.forEach(({ driver: d, distanceText }) => {
       // 1. Realtime Socket.IO event for in-app popup
-      emitDriverOffer(d.userId, ride._id, ride, "1.2 km", 30);
+      emitDriverOffer(d.userId, ride._id, ride, distanceText, 30);
 
       // 2. Background FCM Push Notification for mobile device banner
       sendPushNotification(d.userId, {
@@ -102,7 +105,7 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
         }
       }).catch(err => console.error("[DB] Ride offer notification create error:", err.message));
     });
-  }).catch(() => {});
+  }).catch(err => console.error("[Ride Dispatch] Error finding eligible drivers:", err.message));
 
   return ok(res, ride, "Ride requested; searching for nearby drivers", 201);
 }));

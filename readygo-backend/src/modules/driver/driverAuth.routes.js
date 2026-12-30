@@ -113,12 +113,17 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
 
   let driverProfile = await DriverProfile.findOne({ userId: user._id });
   if (!driverProfile) {
+    const initialCat = req.body.vehicleCategory || "moto";
     driverProfile = await DriverProfile.create({
       userId: user._id,
       applicationStatus: "APPROVED",
       availability: "ONLINE",
       city: "Delhi NCR",
-      vehicleCategory: req.body.vehicleCategory || "moto"
+      vehicleCategory: initialCat,
+      vehicle: {
+        category: initialCat,
+        vehicleType: initialCat
+      }
     });
   } else {
     driverProfile.applicationStatus = "APPROVED";
@@ -239,12 +244,17 @@ router.post("/otp/verify-external", otpLimiter, validateBody(externalDriverLogin
 
   let driverProfile = await DriverProfile.findOne({ userId: user._id });
   if (!driverProfile) {
+    const initialCat = req.body.vehicleCategory || "moto";
     driverProfile = await DriverProfile.create({
       userId: user._id,
       applicationStatus: "APPROVED",
       availability: "ONLINE",
       city: "Delhi NCR",
-      vehicleCategory: req.body.vehicleCategory || "moto"
+      vehicleCategory: initialCat,
+      vehicle: {
+        category: initialCat,
+        vehicleType: initialCat
+      }
     });
   } else {
     driverProfile.applicationStatus = "APPROVED";
