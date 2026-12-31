@@ -16,8 +16,8 @@ const NotificationSchema = new mongoose.Schema(
     },
     role: {
       type: String,
-      enum: ["driver", "rider", "admin", "all"],
-      default: "driver",
+      enum: ["RIDER", "DRIVER", "ADMIN", "ALL", "driver", "rider", "admin", "all"],
+      default: "DRIVER",
       index: true,
     },
     type: {

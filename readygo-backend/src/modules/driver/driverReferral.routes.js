@@ -333,7 +333,7 @@ router.post("/admin/referrals/:referralId/review", requireAuth, allowRoles("admi
     await Notification.create({
       notificationId: "ntf_" + Math.random().toString(36).substring(2, 9),
       userId: referral.referrerDriverId,
-      role: "driver",
+      role: "DRIVER",
       type: "REFERRAL_REWARD",
       title: "Referral Bonus Credited! 🎉",
       body: `₹${rewardAmount / 100} has been credited to your Driver Wallet for referred driver completion.`,
@@ -346,6 +346,7 @@ router.post("/admin/referrals/:referralId/review", requireAuth, allowRoles("admi
     sendPushNotification(referral.referrerDriverId, {
       title: "Referral Bonus Credited! 🎉",
       body: `₹${rewardAmount / 100} has been credited to your Driver Wallet!`,
+      appType: "DRIVER",
       data: { type: "REFERRAL_REWARD", referralId: referral.referralId }
     }).catch(() => {});
   } else {

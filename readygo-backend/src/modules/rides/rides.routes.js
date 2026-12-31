@@ -19,15 +19,23 @@ import { sendPushNotification } from "../../services/notificationService.js";
 import { findEligibleDriversForRide } from "../../services/rideMatchingService.js";
 import { formatChatMessage, resolveRideParticipant } from "../../services/chatService.js";
 import { getOrCreateRiderOtp } from "../../services/rideOtpService.js";
+import { computeRouteMetrics, calculateCategoryFare, findVehicleCategory, validateTripLocations } from "../../services/fareService.js";
+import { revokeRideLocationShares } from "../../services/locationShareService.js";
 const router=Router();
 router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
   quoteId: z.string().optional(),
-  categoryId: z.string(),
+  categoryId: z.string().min(1),
   promoCode: z.string().optional(),
   paymentMethodId: z.string().optional(),
-  pickup: z.object({ latitude: z.number(), longitude: z.number(), address: z.string().optional() }).optional(),
-  dropoff: z.object({ latitude: z.number(), longitude: z.number(), address: z.string().optional() }).optional()
+  pickup: z.object({ latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), address: z.string().optional() }).optional(),
+  dropoff: z.object({ latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), address: z.string().optional() }).optional()
 })), asyncHandler(async (req, res) => {
+  const category = findVehicleCategory(req.body.categoryId);
+  if (!category) {
+    return fail(res, 400, `Invalid vehicle category: ${req.body.categoryId}`, "INVALID_VEHICLE_CATEGORY");
+  }
+  const categoryId = category.id;
+
   let quote = null;
   if (req.body.quoteId && mongoose.isValidObjectId(req.body.quoteId)) {
     quote = await FareQuote.findOne({ _id: req.body.quoteId, riderId: req.user._id });
@@ -44,12 +52,44 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
     return ok(res, recentActiveRide, "Ride already requested; searching for nearby drivers", 200);
   }
 
-  const categoryId = req.body.categoryId || "moto";
-  const pickup = quote?.pickup || req.body.pickup || { latitude: 28.6139, longitude: 77.2090, address: "Current Location" };
-  const dropoff = quote?.dropoff || req.body.dropoff || { latitude: 28.5355, longitude: 77.3910, address: "Destination Location" };
+  const pickup = req.body.pickup || quote?.pickup;
+  const dropoff = req.body.dropoff || quote?.dropoff;
+  if (!pickup || !dropoff) {
+    return fail(res, 400, "Pickup and dropoff coordinates are required", "VALIDATION_ERROR");
+  }
 
-  const option = quote?.options?.find(o => o.categoryId === categoryId);
-  const total = option?.farePaise || 5000;
+  let fareDetails;
+  try {
+    validateTripLocations(pickup, dropoff);
+
+    const hasValidQuote = Boolean(
+      quote &&
+      quote.expiresAt > new Date() &&
+      !req.body.pickup &&
+      !req.body.dropoff &&
+      typeof quote.distanceKm === "number"
+    );
+
+    if (hasValidQuote) {
+      const option = quote.options?.find(o => o.categoryId.toLowerCase() === categoryId);
+      if (option && typeof option.farePaise === "number") {
+        fareDetails = {
+          baseFarePaise: category.baseFarePaise,
+          distanceFarePaise: Math.max(0, option.farePaise - category.baseFarePaise),
+          totalPaise: option.farePaise
+        };
+      }
+    }
+
+    if (!fareDetails) {
+      const route = await computeRouteMetrics(pickup, dropoff);
+      fareDetails = calculateCategoryFare(categoryId, route.distanceKm);
+    }
+  } catch (err) {
+    return fail(res, err.statusCode || 400, err.message, err.code || "FARE_CALCULATION_FAILED");
+  }
+
+  const total = fareDetails.totalPaise;
 
   // Ensure rider has a permanent Ride OTP ("get or create", atomic)
   await getOrCreateRiderOtp(req.user._id).catch(() => {});
@@ -65,7 +105,8 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
     status: "SEARCHING_DRIVER",
     fareBreakdown: {
       currency: "INR",
-      baseFarePaise: total,
+      baseFarePaise: fareDetails.baseFarePaise,
+      distanceFarePaise: fareDetails.distanceFarePaise,
       totalPaise: total,
       discountPaise: 0,
       feesPaise: 0
@@ -77,7 +118,7 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
     console.log(`[Ride Dispatch] Found ${eligibleDrivers.length} eligible driver(s) for ride ${ride._id} (${categoryId}).`);
     if (eligibleDrivers.length === 0) return;
 
-    const fareAmount = Math.round((total || 5000) / 100);
+    const fareAmount = Math.round(total / 100);
     const pickupAddr = pickup?.address || "Pickup Location";
     const dropoffAddr = dropoff?.address || "Destination";
 
@@ -89,6 +130,7 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
       sendPushNotification(d.userId, {
         title: "🚖 New Ride Request!",
         body: `Pickup: ${pickupAddr} • Drop: ${dropoffAddr} • Fare: ₹${fareAmount}`,
+        appType: "DRIVER",
         data: {
           rideId: String(ride._id),
           type: "RIDE_OFFER",
@@ -101,7 +143,7 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
       Notification.create({
         notificationId: `ntf_offer_${ride._id.toString().slice(-6)}_${d.userId.toString().slice(-4)}_${Date.now()}`,
         userId: d.userId,
-        role: "driver",
+        role: "DRIVER",
         type: "RIDE_OFFER",
         title: "New Ride Request",
         body: `New ${categoryId.toUpperCase()} trip request: ${pickupAddr} to ${dropoffAddr} (₹${fareAmount})`,
@@ -241,6 +283,7 @@ router.post("/rides/:rideId/cancel",requireAuth,validateBody(z.object({reason:z.
   ride.cancelledBy = isRider ? "RIDER" : (isDriver ? "DRIVER" : "ADMIN");
   ride.cancelledAt = new Date();
   await ride.save();
+  await revokeRideLocationShares(ride._id).catch(() => {});
   emitRideStatus(ride._id, ride.status, ride.cancelledAt, ride.riderId, ride.driverId);
   return ok(res,ride,"Ride cancelled");
 }));

@@ -6,20 +6,22 @@ import { requireAuth, allowRoles } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { ok, fail } from "../../utils/apiResponse.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
+import { registerDeviceToken } from "../../services/notificationService.js";
 
 const router = Router();
+const DRIVER_ROLE_FILTER = { $in: ["DRIVER", "driver"] };
 
 // 25.3.1 GET /driver/notifications
 router.get("/driver/notifications", requireAuth, allowRoles("driver", "admin", "rider"), asyncHandler(async (req, res) => {
-  const notifCount = await Notification.countDocuments({ userId: req.user._id });
+  const notifCount = await Notification.countDocuments({ userId: req.user._id, role: DRIVER_ROLE_FILTER });
   if (notifCount === 0) {
     await Notification.create({
-      notificationId: `ntf_welcome_${req.user._id.toString().slice(-6)}`,
+      notificationId: `ntf_welcome_${req.user._id.toString().slice(-6)}_${Date.now()}`,
       userId: req.user._id,
-      role: req.user.role || "driver",
-      type: "SYSTEM_ALERT",
+      role: "DRIVER",
+      type: "GENERAL",
       title: "Welcome to ReadyGo! 🚗",
-      body: "Your account is active and ready for rides.",
+      body: "Your driver account is active and ready for rides.",
       isRead: false
     });
   }
@@ -28,6 +30,7 @@ router.get("/driver/notifications", requireAuth, allowRoles("driver", "admin", "
   const limit = Math.max(1, Math.min(50, parseInt(req.query.limit || "20", 10)));
   const filter = {
     userId: req.user._id,
+    role: DRIVER_ROLE_FILTER,
     isDismissed: { $ne: true }
   };
 
@@ -46,11 +49,12 @@ router.get("/driver/notifications", requireAuth, allowRoles("driver", "admin", "
       .limit(limit)
       .lean(),
     Notification.countDocuments(filter),
-    Notification.countDocuments({ userId: req.user._id, isRead: false, isDismissed: { $ne: true } })
+    Notification.countDocuments({ userId: req.user._id, role: DRIVER_ROLE_FILTER, isRead: false, isDismissed: { $ne: true } })
   ]);
 
   const formattedItems = items.map(n => ({
     id: n.notificationId,
+    role: (n.role || "DRIVER").toUpperCase(),
     type: n.type,
     title: n.title,
     body: n.body,
@@ -76,6 +80,7 @@ router.get("/driver/notifications", requireAuth, allowRoles("driver", "admin", "
 router.get("/driver/notifications/unread-count", requireAuth, allowRoles("driver", "admin", "rider"), asyncHandler(async (req, res) => {
   const unreadCount = await Notification.countDocuments({
     userId: req.user._id,
+    role: DRIVER_ROLE_FILTER,
     isRead: false,
     isDismissed: { $ne: true }
   });
@@ -87,7 +92,7 @@ async function resolveNotification(notificationIdParam, user) {
   if (!notificationIdParam) return null;
 
   if (notificationIdParam.includes("{{") || notificationIdParam === "ntf_123") {
-    const latest = await Notification.findOne({ userId: user._id, isDismissed: { $ne: true } }).sort({ createdAt: -1 });
+    const latest = await Notification.findOne({ userId: user._id, role: DRIVER_ROLE_FILTER, isDismissed: { $ne: true } }).sort({ createdAt: -1 });
     if (latest) return latest;
   }
 
@@ -97,6 +102,7 @@ async function resolveNotification(notificationIdParam, user) {
 
   return Notification.findOne({
     userId: user._id,
+    role: DRIVER_ROLE_FILTER,
     $or: conditions
   });
 }
@@ -143,7 +149,7 @@ router.patch("/driver/notifications/:notificationId/read", requireAuth, allowRol
 // 25.3.5 POST /driver/notifications/read-all
 router.post("/driver/notifications/read-all", requireAuth, allowRoles("driver", "admin", "rider"), asyncHandler(async (req, res) => {
   const result = await Notification.updateMany(
-    { userId: req.user._id, isRead: false },
+    { userId: req.user._id, role: DRIVER_ROLE_FILTER, isRead: false },
     { $set: { isRead: true, readAt: new Date() } }
   );
 
@@ -170,6 +176,8 @@ router.delete("/driver/notifications/:notificationId", requireAuth, allowRoles("
 // 25.3.7 POST /devices/register (shared device token registration)
 const deviceRegisterSchema = z.object({
   deviceId: z.string().min(1),
+  appType: z.enum(["RIDER", "DRIVER", "rider", "driver"]).optional(),
+  app: z.enum(["RIDER", "DRIVER", "rider", "driver"]).optional(),
   platform: z.enum(["android", "ios", "web"]).default("android").optional(),
   pushToken: z.string().optional(),
   fcmToken: z.string().optional()
@@ -178,14 +186,12 @@ const deviceRegisterSchema = z.object({
 const handleDeviceRegister = asyncHandler(async (req, res) => {
   const token = req.body.pushToken || req.body.fcmToken;
   if (!token) return fail(res, 400, "pushToken or fcmToken is required", "VALIDATION_ERROR");
-  const device = await Device.findOneAndUpdate(
-    { userId: req.user._id, deviceId: req.body.deviceId },
-    { userId: req.user._id, deviceId: req.body.deviceId, platform: req.body.platform || "android", pushToken: token },
-    { upsert: true, new: true, runValidators: true }
-  );
+  const defaultAppType = req.path.includes("/driver/") ? "DRIVER" : "RIDER";
+  const device = await registerDeviceToken(req.user._id, req.body, defaultAppType);
 
   return ok(res, {
     deviceId: device.deviceId,
+    appType: device.appType,
     platform: device.platform,
     pushToken: device.pushToken,
     updatedAt: device.updatedAt

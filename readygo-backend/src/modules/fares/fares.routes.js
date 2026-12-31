@@ -7,6 +7,7 @@ import { ok, fail } from "../../utils/apiResponse.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
 import { getDirections, getPlaceAutocomplete } from "../../services/googleMapsService.js";
 import { VEHICLE_CATEGORIES as categories } from "../../config/vehicleCategories.js";
+import { computeRouteMetrics, calculateFareOptions } from "../../services/fareService.js";
 const router = Router();
 router.get("/vehicle-categories", (req,res)=>ok(res,categories.map(({baseFarePaise,perKmPaise,...x})=>x)));
 router.get("/vehicle-categories/:categoryId", (req, res) => {
@@ -18,40 +19,33 @@ router.get("/vehicle-categories/:categoryId", (req, res) => {
 const point = z.object({latitude:z.number().min(-90).max(90), longitude:z.number().min(-180).max(180), address:z.string().max(300).optional()});
 router.post("/fares/quote", requireAuth, validateBody(z.object({pickup:point,dropoff:point})), asyncHandler(async(req,res)=>{
   const {pickup,dropoff}=req.body;
-  let distanceKm;
-  let durationMinutes = null;
-  let polyline = null;
-
+  let route;
   try {
-    const route = await getDirections(pickup, dropoff, { mode: "driving" });
-    distanceKm = route.distanceKm;
-    durationMinutes = route.durationMinutes;
-    polyline = route.polyline;
+    route = await computeRouteMetrics(pickup, dropoff);
   } catch (err) {
-    // Fallback to straight-line Haversine distance if Google Maps API key / billing is inactive
-    const rad = x => x * Math.PI / 180;
-    const dLat=rad(dropoff.latitude-pickup.latitude), dLon=rad(dropoff.longitude-pickup.longitude);
-    const a=Math.sin(dLat/2)**2+Math.cos(rad(pickup.latitude))*Math.cos(rad(dropoff.latitude))*Math.sin(dLon/2)**2;
-    distanceKm=Math.max(0.5,6371*2*Math.atan2(Math.sqrt(a),Math.sqrt(1-a)));
+    return fail(res, err.statusCode || 400, err.message, err.code || "FARE_QUOTE_FAILED");
   }
 
-  const options=categories.map(c=>({
-    categoryId:c.id,
-    name:c.name,
-    etaMinutes:c.etaMinutes,
-    farePaise:Math.round(c.baseFarePaise+distanceKm*c.perKmPaise)
-  }));
+  const options = calculateFareOptions(route.distanceKm);
 
-  const quote=await FareQuote.create({riderId:req.user._id,pickup,dropoff,distanceKm,options,expiresAt:new Date(Date.now()+10*60000)});
+  const quote=await FareQuote.create({
+    riderId:req.user._id,
+    pickup,
+    dropoff,
+    distanceKm:route.distanceKm,
+    options,
+    pricingVersion:"v2-server-route",
+    expiresAt:new Date(Date.now()+10*60000)
+  });
   return ok(res,{
     quoteId:quote._id,
     currency:"INR",
-    distanceKm:Number(distanceKm.toFixed(2)),
-    durationMinutes,
-    polyline,
+    distanceKm:route.distanceKm,
+    durationMinutes:route.durationMinutes,
+    polyline:route.polyline,
     expiresAt:quote.expiresAt,
     options,
-    pricingVersion:"v1-google-maps"
+    pricingVersion:"v2-server-route"
   },"Fare quote created",201);
 }));
 router.get("/fares/quotes/:quoteId",requireAuth,asyncHandler(async(req,res)=>{

@@ -8,7 +8,7 @@ import { requireAuth } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { ok, fail } from "../../utils/apiResponse.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
-import { sendPushNotification } from "../../services/notificationService.js";
+import { sendPushNotification, registerDeviceToken } from "../../services/notificationService.js";
 const router = Router();
 router.get("/rider/profile", requireAuth, asyncHandler(async (req,res) => ok(res, { id:req.user._id, phone:req.user.phone, fullName:req.user.fullName, email:req.user.email, avatarUrl:req.user.avatarUrl, referralCode:req.user.referralCode, profileCompleted:req.user.profileCompleted })));
 router.patch("/rider/profile", requireAuth, validateBody(z.object({
@@ -146,17 +146,15 @@ router.delete("/devices/:deviceId", requireAuth, asyncHandler(async (req, res) =
 
 router.post("/devices/register", requireAuth, validateBody(z.object({
   deviceId: z.string().min(1),
+  appType: z.enum(["RIDER", "DRIVER", "rider", "driver"]).optional(),
+  app: z.enum(["RIDER", "DRIVER", "rider", "driver"]).optional(),
   platform: z.enum(["android", "ios", "web"]).optional().default("android"),
   pushToken: z.string().optional(),
   fcmToken: z.string().optional()
 }).passthrough()), asyncHandler(async (req, res) => {
   const token = req.body.pushToken || req.body.fcmToken;
   if (!token) return fail(res, 400, "pushToken or fcmToken is required", "VALIDATION_ERROR");
-  const device = await Device.findOneAndUpdate(
-    { userId: req.user._id, deviceId: req.body.deviceId },
-    { ...req.body, userId: req.user._id, platform: req.body.platform || "android", pushToken: token },
-    { upsert: true, new: true, runValidators: true }
-  );
+  const device = await registerDeviceToken(req.user._id, req.body, "RIDER");
   return ok(res, device, "Device registered");
 }));
 

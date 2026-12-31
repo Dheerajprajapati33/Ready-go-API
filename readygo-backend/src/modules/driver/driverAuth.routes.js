@@ -14,7 +14,7 @@ import { ok, fail } from "../../utils/apiResponse.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
-import { sendPushNotification } from "../../services/notificationService.js";
+import { sendPushNotification, registerDeviceToken } from "../../services/notificationService.js";
 import { getPublicFileUrl } from "../../services/storageService.js";
 
 const router = Router();
@@ -417,17 +417,15 @@ router.post("/logout", requireAuth, asyncHandler(async (req, res) => {
  */
 router.post("/devices/register", requireAuth, validateBody(z.object({
   deviceId: z.string().min(1),
+  appType: z.enum(["RIDER", "DRIVER", "rider", "driver"]).optional(),
+  app: z.enum(["RIDER", "DRIVER", "rider", "driver"]).optional(),
   platform: z.enum(["android", "ios", "web"]).default("android").optional(),
   pushToken: z.string().optional(),
   fcmToken: z.string().optional()
 })), asyncHandler(async (req, res) => {
   const token = req.body.pushToken || req.body.fcmToken;
   if (!token) return fail(res, 400, "pushToken or fcmToken is required", "VALIDATION_ERROR");
-  const device = await Device.findOneAndUpdate(
-    { userId: req.user._id, deviceId: req.body.deviceId },
-    { userId: req.user._id, deviceId: req.body.deviceId, platform: req.body.platform || "android", pushToken: token },
-    { upsert: true, new: true, runValidators: true }
-  );
+  const device = await registerDeviceToken(req.user._id, req.body, "DRIVER");
   return ok(res, device, "Driver device registered");
 }));
 

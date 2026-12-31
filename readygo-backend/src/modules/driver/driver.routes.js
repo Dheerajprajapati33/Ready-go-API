@@ -13,12 +13,13 @@ import { requireAuth, allowRoles } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { ok, fail } from "../../utils/apiResponse.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
-import { sendPushNotification } from "../../services/notificationService.js";
+import { sendPushNotification, registerDeviceToken } from "../../services/notificationService.js";
 import { getPublicFileUrl } from "../../services/storageService.js";
 import { emitRideStatus, emitDriverAssigned, emitRideLocation } from "../../services/socketService.js";
 import { isDriverVehicleEligible } from "../../services/rideMatchingService.js";
 import { formatChatMessage, resolveRideParticipant } from "../../services/chatService.js";
 import { verifyRiderRideOtp } from "../../services/rideOtpService.js";
+import { revokeRideLocationShares } from "../../services/locationShareService.js";
 import driverAuthRoutes from "./driverAuth.routes.js";
 const router=Router();
 router.use("/driver/auth", driverAuthRoutes);
@@ -26,17 +27,15 @@ router.use("/driver/auth", driverAuthRoutes);
 // Driver FCM Push Notification Device Registration
 router.post("/driver/devices/register", requireAuth, allowRoles("driver", "admin", "rider"), validateBody(z.object({
   deviceId: z.string().min(1),
+  appType: z.enum(["RIDER", "DRIVER", "rider", "driver"]).optional(),
+  app: z.enum(["RIDER", "DRIVER", "rider", "driver"]).optional(),
   platform: z.enum(["android", "ios", "web"]).default("android").optional(),
   pushToken: z.string().optional(),
   fcmToken: z.string().optional()
 })), asyncHandler(async (req, res) => {
   const token = req.body.pushToken || req.body.fcmToken;
   if (!token) return fail(res, 400, "pushToken or fcmToken is required", "VALIDATION_ERROR");
-  const device = await Device.findOneAndUpdate(
-    { userId: req.user._id, deviceId: req.body.deviceId },
-    { userId: req.user._id, deviceId: req.body.deviceId, platform: req.body.platform || "android", pushToken: token },
-    { upsert: true, new: true, runValidators: true }
-  );
+  const device = await registerDeviceToken(req.user._id, req.body, "DRIVER");
   return ok(res, device, "Driver device registered");
 }));
 
@@ -787,6 +786,7 @@ const handleAcceptOffer = asyncHandler(async (req, res) => {
       sendPushNotification(ride.riderId, {
         title: "✅ Driver Assigned!",
         body: `${driverName} accepted your ride (${vehicleModel} - ${vehiclePlate}). Arriving in 3 mins.`,
+        appType: "RIDER",
         data: {
           rideId: String(ride._id),
           driverId: String(req.user._id),
@@ -799,7 +799,7 @@ const handleAcceptOffer = asyncHandler(async (req, res) => {
       Notification.create({
         notificationId: `ntf_assigned_${ride._id.toString().slice(-6)}_${Date.now()}`,
         userId: ride.riderId,
-        role: "rider",
+        role: "RIDER",
         type: "DRIVER_ASSIGNED",
         title: "Driver Assigned",
         body: `${driverName} has accepted your trip request (${vehiclePlate}). ETA: 3 mins.`,
@@ -872,6 +872,7 @@ router.post("/driver/rides/:rideId/arrived", requireAuth, allowRoles("driver", "
     sendPushNotification(ride.riderId, {
       title: "📍 Driver Arrived!",
       body: `${req.user.fullName || "Your driver"} has arrived at the pickup location.`,
+      appType: "RIDER",
       data: {
         rideId: String(ride._id),
         type: "DRIVER_ARRIVED",
@@ -882,7 +883,7 @@ router.post("/driver/rides/:rideId/arrived", requireAuth, allowRoles("driver", "
     Notification.create({
       notificationId: `ntf_arrived_${ride._id.toString().slice(-6)}_${Date.now()}`,
       userId: ride.riderId,
-      role: "rider",
+      role: "RIDER",
       type: "DRIVER_ARRIVED",
       title: "Driver Arrived",
       body: `${req.user.fullName || "Your driver"} is waiting at the pickup location.`,
@@ -1039,6 +1040,7 @@ router.post("/driver/rides/:rideId/complete", requireAuth, allowRoles("driver", 
   ride.status = "COMPLETED";
   ride.completedAt = new Date();
   await ride.save();
+  await revokeRideLocationShares(ride._id).catch(() => {});
   emitRideStatus(ride._id, ride.status);
 
   if (ride.riderId) {
@@ -1046,6 +1048,7 @@ router.post("/driver/rides/:rideId/complete", requireAuth, allowRoles("driver", 
     sendPushNotification(ride.riderId, {
       title: "🏁 Trip Completed!",
       body: `You have reached your destination. Total fare: ₹${totalFare}. Thank you for riding with ReadyGo!`,
+      appType: "RIDER",
       data: {
         rideId: String(ride._id),
         type: "TRIP_COMPLETED",
@@ -1056,7 +1059,7 @@ router.post("/driver/rides/:rideId/complete", requireAuth, allowRoles("driver", 
     Notification.create({
       notificationId: `ntf_completed_${ride._id.toString().slice(-6)}_${Date.now()}`,
       userId: ride.riderId,
-      role: "rider",
+      role: "RIDER",
       type: "TRIP_COMPLETED",
       title: "Trip Completed",
       body: `Your trip has ended. Total fare: ₹${totalFare}.`,

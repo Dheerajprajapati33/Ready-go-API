@@ -5,12 +5,19 @@ import SafetyEvent from "../../models/SafetyEvent.js";
 import EmergencyContact from "../../models/EmergencyContact.js";
 import User from "../../models/User.js";
 import AuditLog from "../../models/AuditLog.js";
+import Ride from "../../models/Ride.js";
 import { requireAuth, allowRoles } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { ok, fail } from "../../utils/apiResponse.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
 import { sendPushNotification } from "../../services/notificationService.js";
 import { emitSafetySosStatus } from "../../services/socketService.js";
+import {
+  enableRideLocationShare,
+  revokeRideLocationShares,
+  getPublicTrackingPayload,
+  TERMINAL_RIDE_STATUSES
+} from "../../services/locationShareService.js";
 
 const router=Router();
 
@@ -64,14 +71,58 @@ router.delete("/safety/emergency-contacts/:contactId", requireAuth, handleDelete
 
 router.post("/safety/location-sharing", requireAuth, validateBody(z.object({
   enabled: z.boolean(),
-  rideId: z.union([z.string(), z.number()]).optional().nullable()
+  rideId: z.union([z.string(), z.number()])
 })), asyncHandler(async (req, res) => {
+  const rideIdStr = String(req.body.rideId || "").trim();
+  if (!mongoose.isValidObjectId(rideIdStr)) {
+    return fail(res, 400, "Valid rideId is required for location sharing", "VALIDATION_ERROR");
+  }
+
+  const ride = await Ride.findById(rideIdStr);
+  if (!ride) {
+    return fail(res, 404, "Ride not found", "NOT_FOUND");
+  }
+
+  const isRider = String(ride.riderId) === String(req.user._id);
+  const isPrivileged = ["admin", "safety"].includes(req.user.role);
+  if (!isRider && !isPrivileged) {
+    return fail(res, 403, "Not allowed to manage location sharing for this ride", "FORBIDDEN");
+  }
+
+  if (req.body.enabled) {
+    if (TERMINAL_RIDE_STATUSES.has(ride.status)) {
+      return fail(res, 409, "Cannot share location for a ride that has already ended", "STATE_CONFLICT");
+    }
+
+    const share = await enableRideLocationShare(ride, ride.riderId);
+    const baseUrl = (process.env.PUBLIC_TRACKING_BASE_URL || `${req.protocol}://${req.get("host")}`).replace(/\/+$/, "");
+    const shareUrl = `${baseUrl}/track/${share.token}`;
+
+    return ok(res, {
+      enabled: true,
+      rideId: String(ride._id),
+      shareUrl,
+      expiresAt: share.expiresAt,
+      updatedAt: new Date().toISOString()
+    }, "Live location sharing enabled");
+  }
+
+  await revokeRideLocationShares(ride._id);
   return ok(res, {
-    enabled: req.body.enabled,
-    rideId: req.body.rideId || null,
-    updatedAt: new Date().toISOString(),
-    note: "Location sharing status updated"
-  }, "Location sharing updated");
+    enabled: false,
+    rideId: String(ride._id),
+    shareUrl: null,
+    expiresAt: null,
+    updatedAt: new Date().toISOString()
+  }, "Live location sharing stopped");
+}));
+
+router.get("/safety/track/:token", asyncHandler(async (req, res) => {
+  const payload = await getPublicTrackingPayload(req.params.token);
+  if (!payload) {
+    return fail(res, 410, "This live location sharing link has expired or been stopped.", "SHARE_LINK_EXPIRED");
+  }
+  return ok(res, payload, "Live ride tracking retrieved");
 }));
 
 // SOS Emergency Trigger

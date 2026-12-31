@@ -23,6 +23,7 @@ import driverReferralRoutes from "./modules/driver/driverReferral.routes.js";
 import driverNotificationRoutes from "./modules/driver/driverNotification.routes.js";
 import savedPlacesRoutes from "./modules/users/savedPlaces.routes.js";
 import mapRoutes from "./modules/maps/maps.routes.js";
+import { renderPublicTrackingHtml } from "./services/locationShareService.js";
 
 const app=express();
 app.set("trust proxy", 1);
@@ -35,6 +36,13 @@ app.use(requestContext);
 if(process.env.NODE_ENV!=="test")app.use(morgan("combined"));
 app.use("/api",rateLimit({windowMs:15*60*1000,limit:1000,standardHeaders:true,legacyHeaders:false,validate:{xForwardedForHeader:false}}));
 app.get("/health",(req,res)=>res.json({success:true,data:{status:"ok",service:"readygo-backend",timestamp:new Date().toISOString()}}));
+app.get("/track/:token", (req, res) => {
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: https://*.tile.openstreetmap.org https://unpkg.com; connect-src 'self';"
+  );
+  res.type("html").send(renderPublicTrackingHtml(req.params.token));
+});
 const prefixes = Array.from(new Set([process.env.API_PREFIX || "/api/v1", "/api"]));
 for (const p of prefixes) {
   app.use(`${p}/auth`, authRoutes);

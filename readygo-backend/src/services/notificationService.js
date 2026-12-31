@@ -39,14 +39,55 @@ try {
   isFirebaseReady = false;
 }
 
+const RIDER_ONLY_PUSH_TYPES = new Set(["DRIVER_ASSIGNED", "DRIVER_ARRIVED", "TRIP_COMPLETED"]);
+const DRIVER_ONLY_PUSH_TYPES = new Set(["RIDE_OFFER", "REFERRAL_REWARD", "DOCUMENT_EXPIRING", "INCENTIVE_UNLOCKED", "SURGE_ALERT", "TRIP_CREDIT"]);
+
+export function normalizeAppType(value, fallback = null) {
+  if (!value || typeof value !== "string") return fallback;
+  const upper = value.trim().toUpperCase();
+  if (upper === "RIDER" || upper === "DRIVER") return upper;
+  return fallback;
+}
+
+export async function registerDeviceToken(userId, body, defaultAppType = "RIDER") {
+  const token = body.pushToken || body.fcmToken;
+  const appType = normalizeAppType(body.appType || body.app, defaultAppType);
+  const platform = body.platform || "android";
+
+  return Device.findOneAndUpdate(
+    { userId, deviceId: body.deviceId, appType },
+    { userId, deviceId: body.deviceId, appType, platform, pushToken: token },
+    { upsert: true, new: true, runValidators: true }
+  );
+}
+
 /**
- * Send push notification to all devices registered by a user
+ * Send push notification to devices registered by a user for the target app
  * @param {string|import("mongoose").Types.ObjectId} userId
- * @param {{ title: string, body: string, data?: Record<string, string> }} payload
+ * @param {{ title: string, body: string, data?: Record<string, string>, appType?: "RIDER"|"DRIVER" }} payload
  */
-export async function sendPushNotification(userId, { title, body, data = {} }) {
+export async function sendPushNotification(userId, { title, body, data = {}, appType }) {
   try {
-    const devices = await Device.find({ userId });
+    let targetAppType = normalizeAppType(appType) || normalizeAppType(data?.appType);
+    const notifType = typeof data?.type === "string" ? data.type.toUpperCase() : "";
+
+    if (!targetAppType) {
+      if (RIDER_ONLY_PUSH_TYPES.has(notifType)) {
+        targetAppType = "RIDER";
+      } else if (DRIVER_ONLY_PUSH_TYPES.has(notifType)) {
+        targetAppType = "DRIVER";
+      }
+    }
+
+    const query = { userId };
+    if (targetAppType === "DRIVER") {
+      query.appType = "DRIVER";
+    } else if (targetAppType === "RIDER") {
+      // Never deliver rider-only pushes to DRIVER app devices
+      query.appType = { $ne: "DRIVER" };
+    }
+
+    const devices = await Device.find(query);
 
     if (!devices || devices.length === 0) {
       console.log(`[FCM] No registered devices found for user ${userId}`);
@@ -154,6 +195,8 @@ export async function sendPushNotification(userId, { title, body, data = {} }) {
 }
 
 export default {
-  sendPushNotification
+  sendPushNotification,
+  registerDeviceToken,
+  normalizeAppType
 };
 

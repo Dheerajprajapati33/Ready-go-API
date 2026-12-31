@@ -123,6 +123,7 @@ export async function sendChatPushNotification(ride, chatPayload) {
     await sendPushNotification(recipientUserId, {
       title: `New message from ${senderLabel}`,
       body: chatPayload.message,
+      appType: isFromRider ? "DRIVER" : "RIDER",
       data
     });
   } catch (err) {
