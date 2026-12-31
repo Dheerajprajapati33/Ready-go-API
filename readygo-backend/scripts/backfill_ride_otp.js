@@ -1,12 +1,20 @@
 import "dotenv/config";
+import dns from "node:dns";
 import mongoose from "mongoose";
 import User from "../src/models/User.js";
 import { getOrCreateRiderOtp } from "../src/services/rideOtpService.js";
+
+// Use public DNS for mongodb+srv SRV resolution on networks that block SRV queries
+dns.setServers(["8.8.8.8", "1.1.1.1"]);
 
 async function run() {
   const uri = process.env.MONGO_URI || process.env.MONGODB_URI;
   if (!uri) {
     console.error("Missing MONGO_URI / MONGODB_URI");
+    process.exit(1);
+  }
+  if (!process.env.RIDE_OTP_ENCRYPTION_KEY || !process.env.RIDE_OTP_HMAC_KEY) {
+    console.error("Missing RIDE_OTP_ENCRYPTION_KEY or RIDE_OTP_HMAC_KEY (must match Render Environment values)");
     process.exit(1);
   }
 
