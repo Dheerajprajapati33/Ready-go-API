@@ -6,6 +6,8 @@ import DriverDocument from "../../models/DriverDocument.js";
 import Device from "../../models/Device.js";
 import User from "../../models/User.js";
 import Ride from "../../models/Ride.js";
+import RideMessage from "../../models/RideMessage.js";
+import RideOtpAudit from "../../models/RideOtpAudit.js";
 import Notification from "../../models/Notification.js";
 import { requireAuth, allowRoles } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
@@ -15,6 +17,8 @@ import { sendPushNotification } from "../../services/notificationService.js";
 import { getPublicFileUrl } from "../../services/storageService.js";
 import { emitRideStatus, emitDriverAssigned, emitRideLocation } from "../../services/socketService.js";
 import { isDriverVehicleEligible } from "../../services/rideMatchingService.js";
+import { formatChatMessage, resolveRideParticipant } from "../../services/chatService.js";
+import { verifyRiderRideOtp } from "../../services/rideOtpService.js";
 import driverAuthRoutes from "./driverAuth.routes.js";
 const router=Router();
 router.use("/driver/auth", driverAuthRoutes);
@@ -824,6 +828,24 @@ router.post("/driver/offers/:offerId/reject", requireAuth, allowRoles("driver", 
   }, "Offer rejected");
 }));
 
+router.get("/driver/rides/:rideId/messages", requireAuth, allowRoles("driver", "admin", "rider"), asyncHandler(async (req, res) => {
+  const rideIdParam = req.params.rideId;
+  if (!rideIdParam || !mongoose.isValidObjectId(rideIdParam)) {
+    return fail(res, 404, "Ride not found", "NOT_FOUND");
+  }
+
+  const ride = await Ride.findById(rideIdParam);
+  if (!ride) return fail(res, 404, "Ride not found", "NOT_FOUND");
+
+  const participant = resolveRideParticipant(ride, req.user._id, req.user.role);
+  if (!participant.isParticipant) {
+    return fail(res, 403, "Not allowed to view messages for this ride", "FORBIDDEN");
+  }
+
+  const messages = await RideMessage.find({ rideId: ride._id }).sort({ createdAt: 1, _id: 1 });
+  return ok(res, { items: messages.map(formatChatMessage) });
+}));
+
 router.post("/driver/rides/:rideId/arrived", requireAuth, allowRoles("driver", "admin"), asyncHandler(async (req, res) => {
   let ride = null;
   if (mongoose.isValidObjectId(req.params.rideId)) {
@@ -885,24 +907,40 @@ function haversineMeters(lat1, lon1, lat2, lon2) {
 }
 
 router.post("/driver/rides/:rideId/start", requireAuth, allowRoles("driver", "admin"), asyncHandler(async (req, res) => {
-  let ride = null;
-  if (mongoose.isValidObjectId(req.params.rideId)) {
-    ride = await Ride.findById(req.params.rideId);
-  }
+  const recordAudit = (rideId, result) => {
+    RideOtpAudit.create({
+      rideId,
+      driverId: req.user._id,
+      result,
+      ip: req.ip || ""
+    }).catch(() => {});
+  };
+
+  const ride = mongoose.isValidObjectId(req.params.rideId)
+    ? await Ride.findById(req.params.rideId)
+    : null;
+
   if (!ride) {
-    return fail(res, 404, "Ride not found", "NOT_FOUND");
+    return fail(res, 404, "Ride not found.", "RIDE_NOT_FOUND");
   }
-  if (ride.driverId && String(ride.driverId) !== String(req.user._id) && req.user.role !== "admin") {
-    return fail(res, 403, "You are not assigned to this ride", "FORBIDDEN");
+
+  const isAssignedDriver = Boolean(ride.driverId && String(ride.driverId) === String(req.user._id));
+  if (!isAssignedDriver && req.user.role !== "admin") {
+    recordAudit(ride._id, "NOT_ASSIGNED");
+    return fail(res, 403, "You are not assigned to this ride.", "NOT_ASSIGNED_DRIVER");
   }
-  if (!ride.driverId) {
-    ride.driverId = req.user._id;
+
+  if (["CANCELLED_BY_RIDER", "CANCELLED_BY_DRIVER", "NO_DRIVER_FOUND"].includes(ride.status)) {
+    recordAudit(ride._id, "CANCELLED");
+    return fail(res, 409, "This ride was cancelled.", "RIDE_CANCELLED");
   }
-  if (["COMPLETED", "CANCELLED_BY_RIDER", "CANCELLED_BY_DRIVER"].includes(ride.status)) {
-    return fail(res, 409, "Ride is already terminal", "STATE_CONFLICT");
+  if (["IN_PROGRESS", "COMPLETED"].includes(ride.status)) {
+    recordAudit(ride._id, "ALREADY_STARTED");
+    return fail(res, 409, "This ride has already started.", "RIDE_ALREADY_STARTED");
   }
   if (ride.status !== "DRIVER_ARRIVED") {
-    return fail(res, 409, "Driver must arrive at pickup location before starting the ride", "DRIVER_NOT_ARRIVED");
+    recordAudit(ride._id, "NOT_READY");
+    return fail(res, 409, "Mark arrival at the pickup before starting.", "RIDE_NOT_READY");
   }
 
   const profile = await DriverProfile.findOne({ userId: req.user._id }).lean();
@@ -919,6 +957,7 @@ router.post("/driver/rides/:rideId/start", requireAuth, allowRoles("driver", "ad
   ) {
     const distanceMeters = haversineMeters(driverLat, driverLon, pickupLat, pickupLon);
     if (distanceMeters > 500) {
+      recordAudit(ride._id, "TOO_FAR");
       return fail(res, 400, "Driver is too far from the pickup location to start the ride", "TOO_FAR_FROM_PICKUP", {
         distanceMeters: Math.round(distanceMeters),
         maxAllowedMeters: 500
@@ -926,11 +965,57 @@ router.post("/driver/rides/:rideId/start", requireAuth, allowRoles("driver", "ad
     }
   }
 
-  ride.status = "IN_PROGRESS";
-  ride.startedAt = new Date();
-  await ride.save();
-  emitRideStatus(ride._id, ride.status);
-  return ok(res, ride, "Ride started");
+  const otpRequired = process.env.RIDE_OTP_REQUIRED !== "false";
+  const rawOtp = req.body?.otp;
+  const hasOtpProvided = rawOtp !== undefined && rawOtp !== null && String(rawOtp).trim() !== "";
+
+  if (otpRequired && !hasOtpProvided) {
+    recordAudit(ride._id, "OTP_REQUIRED");
+    return fail(res, 422, "Enter the passenger's Ride OTP.", "RIDE_OTP_REQUIRED");
+  }
+
+  if (hasOtpProvided) {
+    if (typeof rawOtp !== "string" || !/^\d{4,6}$/.test(rawOtp.trim())) {
+      recordAudit(ride._id, "INVALID_OTP");
+      return fail(res, 422, "Incorrect OTP. Please try again.", "INVALID_RIDE_OTP");
+    }
+    const isMatch = await verifyRiderRideOtp(ride.riderId, rawOtp.trim());
+    if (!isMatch) {
+      recordAudit(ride._id, "INVALID_OTP");
+      return fail(res, 422, "Incorrect OTP. Please try again.", "INVALID_RIDE_OTP");
+    }
+  }
+
+  const startedAt = new Date();
+  const updatedRide = await Ride.findOneAndUpdate(
+    {
+      _id: ride._id,
+      ...(req.user.role === "admin" ? {} : { driverId: req.user._id }),
+      status: "DRIVER_ARRIVED"
+    },
+    { $set: { status: "IN_PROGRESS", startedAt } },
+    { new: true }
+  );
+
+  if (!updatedRide) {
+    const latest = await Ride.findById(ride._id);
+    if (latest && ["CANCELLED_BY_RIDER", "CANCELLED_BY_DRIVER", "NO_DRIVER_FOUND"].includes(latest.status)) {
+      return fail(res, 409, "This ride was cancelled.", "RIDE_CANCELLED");
+    }
+    if (latest && ["IN_PROGRESS", "COMPLETED"].includes(latest.status)) {
+      return fail(res, 409, "This ride has already started.", "RIDE_ALREADY_STARTED");
+    }
+    return fail(res, 409, "Mark arrival at the pickup before starting.", "RIDE_NOT_READY");
+  }
+
+  recordAudit(updatedRide._id, "SUCCESS");
+  emitRideStatus(updatedRide._id, updatedRide.status, updatedRide.startedAt, updatedRide.riderId, updatedRide.driverId);
+  return ok(res, {
+    id: String(updatedRide._id),
+    _id: updatedRide._id,
+    status: updatedRide.status,
+    startedAt: updatedRide.startedAt.toISOString()
+  }, "Ride started");
 }));
 
 router.post("/driver/rides/:rideId/complete", requireAuth, allowRoles("driver", "admin"), asyncHandler(async (req, res) => {

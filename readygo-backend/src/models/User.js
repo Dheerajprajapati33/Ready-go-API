@@ -13,6 +13,15 @@ const UserSchema = new mongoose.Schema({
     ridePushEnabled: { type: Boolean, default: true }
   },
   profileCompleted: { type: Boolean, default: false },
-  status: { type: String, enum: ["ACTIVE", "SUSPENDED", "DELETED"], default: "ACTIVE" }
+  status: { type: String, enum: ["ACTIVE", "SUSPENDED", "DELETED"], default: "ACTIVE" },
+  rideOtpEncrypted: { type: String, select: false },
+  rideOtpLookup: { type: String, select: false },
+  rideOtpCreatedAt: { type: Date, select: false }
 }, { timestamps: true });
+
+UserSchema.index(
+  { rideOtpLookup: 1 },
+  { unique: true, partialFilterExpression: { rideOtpLookup: { $type: "string" } } }
+);
+
 export default mongoose.model("User", UserSchema);

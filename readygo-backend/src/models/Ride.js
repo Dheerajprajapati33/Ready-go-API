@@ -13,6 +13,10 @@ const schema = new mongoose.Schema({
     surgePaise: Number, feesPaise: Number, discountPaise: Number, totalPaise: Number
   },
   status: { type: String, enum: ["REQUESTED", "SEARCHING_DRIVER", "DRIVER_ASSIGNED", "DRIVER_ARRIVED", "IN_PROGRESS", "COMPLETED", "CANCELLED_BY_RIDER", "CANCELLED_BY_DRIVER", "NO_DRIVER_FOUND"], default: "REQUESTED", index: true },
-  cancelReason: String, startedAt: Date, completedAt: Date
+  cancelReason: String,
+  cancelledBy: String,
+  cancelledAt: Date,
+  startedAt: Date,
+  completedAt: Date
 }, { timestamps: true });
 export default mongoose.model("Ride", schema);

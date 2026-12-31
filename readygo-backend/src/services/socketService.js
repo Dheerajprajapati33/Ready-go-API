@@ -5,6 +5,7 @@ import mongoose from "mongoose";
 import User from "../models/User.js";
 import Ride from "../models/Ride.js";
 import DriverProfile from "../models/DriverProfile.js";
+import { processChatSend, sendChatPushNotification } from "./chatService.js";
 
 let ioInstance = null;
 const socketThrottleMap = new Map();
@@ -253,6 +254,47 @@ export function initSocket(httpServer) {
       }
     });
 
+    // In-ride chat send handler (ack within 8 seconds)
+    socket.on("chat:send", async (data, callback) => {
+      let ackSent = false;
+      const sendAck = (payload) => {
+        if (ackSent) return;
+        ackSent = true;
+        if (typeof callback === "function") callback(payload);
+      };
+
+      const ackTimer = setTimeout(() => {
+        sendAck({ success: false, error: "Request timed out" });
+      }, 7500);
+
+      try {
+        const result = await processChatSend({
+          rideId: data?.rideId,
+          message: data?.message,
+          clientMessageId: data?.clientMessageId,
+          timestamp: data?.timestamp,
+          userId,
+          tokenRole: role
+        });
+
+        clearTimeout(ackTimer);
+
+        if (!result.ok) {
+          return sendAck({ success: false, error: result.error || "Failed to send message" });
+        }
+
+        if (!result.duplicate && result.payload) {
+          emitChatMessage(result.ride, result.payload);
+          sendChatPushNotification(result.ride, result.payload);
+        }
+
+        return sendAck({ success: true });
+      } catch (err) {
+        clearTimeout(ackTimer);
+        return sendAck({ success: false, error: err?.message || "Failed to send message" });
+      }
+    });
+
     // Clean up throttling on disconnect
     socket.on("disconnect", () => {
       socketThrottleMap.delete(socket.id);
@@ -277,14 +319,45 @@ export function getIO() {
  * 1. ride:status
  * Payload: rideId, status, changedAt
  */
-export function emitRideStatus(rideId, status, changedAt = null) {
+export function emitRideStatus(rideId, status, changedAt = null, riderId = null, driverId = null) {
   if (!ioInstance) return;
   const payload = {
     rideId: String(rideId),
     status,
     changedAt: changedAt ? new Date(changedAt).toISOString() : new Date().toISOString()
   };
-  ioInstance.to(`room:ride_${rideId}`).to(`ride:${rideId}`).emit("ride:status", payload);
+
+  const targets = [`room:ride_${rideId}`, `ride:${rideId}`];
+  if (riderId) {
+    const rid = String(riderId?._id || riderId);
+    targets.push(`room:rider_${rid}`, `rider:${rid}`, `room:user_${rid}`, `user:${rid}`);
+  }
+  if (driverId) {
+    const did = String(driverId?._id || driverId);
+    targets.push(`room:driver_${did}`, `driver:${did}`, `room:user_${did}`, `user:${did}`);
+  }
+
+  ioInstance.to(targets).emit("ride:status", payload);
+}
+
+/**
+ * Emit chat:message to both the rider and the driver of a ride
+ */
+export function emitChatMessage(ride, chatPayload) {
+  if (!ioInstance || !ride || !chatPayload) return;
+  const targets = [];
+
+  if (ride.riderId) {
+    const rid = String(ride.riderId?._id || ride.riderId);
+    targets.push(`room:rider_${rid}`, `rider:${rid}`, `room:user_${rid}`, `user:${rid}`);
+  }
+  if (ride.driverId) {
+    const did = String(ride.driverId?._id || ride.driverId);
+    targets.push(`room:driver_${did}`, `driver:${did}`, `room:user_${did}`, `user:${did}`);
+  }
+
+  if (targets.length === 0) return;
+  ioInstance.to(targets).emit("chat:message", chatPayload);
 }
 
 /**

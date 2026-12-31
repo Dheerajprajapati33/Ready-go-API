@@ -14,8 +14,11 @@ import { ok, fail } from "../../utils/apiResponse.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
 import { emitRideStatus, emitDriverOffer } from "../../services/socketService.js";
 import Notification from "../../models/Notification.js";
+import RideMessage from "../../models/RideMessage.js";
 import { sendPushNotification } from "../../services/notificationService.js";
 import { findEligibleDriversForRide } from "../../services/rideMatchingService.js";
+import { formatChatMessage, resolveRideParticipant } from "../../services/chatService.js";
+import { getOrCreateRiderOtp } from "../../services/rideOtpService.js";
 const router=Router();
 router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
   quoteId: z.string().optional(),
@@ -47,6 +50,9 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
 
   const option = quote?.options?.find(o => o.categoryId === categoryId);
   const total = option?.farePaise || 5000;
+
+  // Ensure rider has a permanent Ride OTP ("get or create", atomic)
+  await getOrCreateRiderOtp(req.user._id).catch(() => {});
 
   const ride = await Ride.create({
     riderId: req.user._id,
@@ -110,12 +116,41 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
   return ok(res, ride, "Ride requested; searching for nearby drivers", 201);
 }));
 router.get("/rider/rides", requireAuth, allowRoles("rider"), asyncHandler(async (req, res) => {
-  const page = Math.max(1, Number(req.query.page) || 1), limit = Math.min(50, Math.max(1, Number(req.query.limit) || 10));
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 10));
+  const filter = { riderId: req.user._id };
+
+  if (String(req.query.status || "").toUpperCase() !== "ALL") {
+    filter.status = { $in: ["COMPLETED", "CANCELLED_BY_RIDER", "CANCELLED_BY_DRIVER"] };
+  }
+
   const [items, total] = await Promise.all([
-    Ride.find({ riderId: req.user._id }).populate("driverId", "fullName phone avatarUrl").sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit),
-    Ride.countDocuments({ riderId: req.user._id })
+    Ride.find(filter)
+      .populate("driverId", "fullName phone avatarUrl")
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit),
+    Ride.countDocuments(filter)
   ]);
   return ok(res, { items, pagination: { page, limit, total } });
+}));
+
+router.get("/rides/:rideId/messages", requireAuth, asyncHandler(async (req, res) => {
+  const rideIdParam = req.params.rideId;
+  if (!rideIdParam || !mongoose.isValidObjectId(rideIdParam)) {
+    return fail(res, 404, "Ride not found", "NOT_FOUND");
+  }
+
+  const ride = await Ride.findById(rideIdParam);
+  if (!ride) return fail(res, 404, "Ride not found", "NOT_FOUND");
+
+  const participant = resolveRideParticipant(ride, req.user._id, req.user.role);
+  if (!participant.isParticipant) {
+    return fail(res, 403, "Not allowed to view messages for this ride", "FORBIDDEN");
+  }
+
+  const messages = await RideMessage.find({ rideId: ride._id }).sort({ createdAt: 1, _id: 1 });
+  return ok(res, { items: messages.map(formatChatMessage) });
 }));
 
 router.get("/rides/:rideId", requireAuth, asyncHandler(async (req, res) => {
@@ -141,6 +176,10 @@ router.get("/rides/:rideId", requireAuth, asyncHandler(async (req, res) => {
 
   // Populate driver profile and real user details safely
   const rideObj = ride.toObject ? ride.toObject() : { ...ride };
+  delete rideObj.otp;
+  delete rideObj.startPin;
+  delete rideObj.pin;
+
   if (ride.driverId) {
     const rawDriverId = ride.driverId?._id || ride.driverId;
     const driverUser = await User.findById(rawDriverId).select("fullName phone avatarUrl");
@@ -156,6 +195,12 @@ router.get("/rides/:rideId", requireAuth, asyncHandler(async (req, res) => {
     } : null;
   }
 
+  // Expose permanent Ride OTP only to this ride's rider when status is DRIVER_ASSIGNED or DRIVER_ARRIVED
+  if (riderIdStr === userIdStr && ["DRIVER_ASSIGNED", "DRIVER_ARRIVED"].includes(ride.status)) {
+    rideObj.otp = await getOrCreateRiderOtp(req.user._id);
+  }
+
+  res.set("Cache-Control", "no-store");
   return ok(res, rideObj);
 }));
 
@@ -187,11 +232,16 @@ router.get("/rides/:rideId/tracking", requireAuth, asyncHandler(async (req, res)
 router.post("/rides/:rideId/cancel",requireAuth,validateBody(z.object({reason:z.string().max(300).optional()})),asyncHandler(async(req,res)=>{
   const ride=await Ride.findById(req.params.rideId);
   if(!ride) return fail(res,404,"Ride not found","NOT_FOUND");
-  if(String(ride.riderId)!==String(req.user._id)&&String(ride.driverId)!==String(req.user._id)&&req.user.role!=="admin") return fail(res,403,"Forbidden","FORBIDDEN");
+  const isRider = String(ride.riderId) === String(req.user._id);
+  const isDriver = Boolean(ride.driverId && String(ride.driverId) === String(req.user._id));
+  if(!isRider && !isDriver && req.user.role!=="admin") return fail(res,403,"Forbidden","FORBIDDEN");
   if(["COMPLETED","CANCELLED_BY_RIDER","CANCELLED_BY_DRIVER","NO_DRIVER_FOUND"].includes(ride.status)) return fail(res,409,"Ride is already terminal","STATE_CONFLICT");
-  ride.status=String(ride.riderId)===String(req.user._id)?"CANCELLED_BY_RIDER":"CANCELLED_BY_DRIVER";
-  ride.cancelReason=req.body.reason; await ride.save();
-  emitRideStatus(ride._id, ride.status);
+  ride.status = isRider ? "CANCELLED_BY_RIDER" : "CANCELLED_BY_DRIVER";
+  ride.cancelReason = req.body.reason;
+  ride.cancelledBy = isRider ? "RIDER" : (isDriver ? "DRIVER" : "ADMIN");
+  ride.cancelledAt = new Date();
+  await ride.save();
+  emitRideStatus(ride._id, ride.status, ride.cancelledAt, ride.riderId, ride.driverId);
   return ok(res,ride,"Ride cancelled");
 }));
 const handleGetReceipt = asyncHandler(async (req, res) => {

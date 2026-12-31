@@ -15,6 +15,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { sendPushNotification } from "../../services/notificationService.js";
+import { getOrCreateRiderOtp } from "../../services/rideOtpService.js";
 
 const router = Router();
 const otpLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
@@ -63,6 +64,8 @@ router.post("/otp/verify", otpLimiter, validateBody(verifySchema), asyncHandler(
       { userId: user._id, applicationStatus: "APPROVED", availability: "ONLINE" },
       { upsert: true }
     );
+  } else if (user.role === "rider" && isNewUser) {
+    await getOrCreateRiderOtp(user._id).catch(() => {});
   }
 
   const sessionId = crypto.randomUUID();
@@ -134,6 +137,8 @@ router.post("/otp/verify-external", verifyExternalLimiter, validateBody(external
       { userId: user._id, applicationStatus: "APPROVED", availability: "ONLINE" },
       { upsert: true }
     );
+  } else if (user.role === "rider" && isNewUser) {
+    await getOrCreateRiderOtp(user._id).catch(() => {});
   }
 
   const sessionId = crypto.randomUUID();
