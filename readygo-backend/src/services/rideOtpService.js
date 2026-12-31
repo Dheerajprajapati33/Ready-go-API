@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import User from "../models/User.js";
 
-const TOTAL_OTP_SPACE = 900000;
-const CAPACITY_WARNING_THRESHOLD = Math.floor(TOTAL_OTP_SPACE * 0.7); // 630,000
+const TOTAL_OTP_SPACE = 9000;
+const CAPACITY_WARNING_THRESHOLD = Math.floor(TOTAL_OTP_SPACE * 0.7); // 6,300
 let warnedDevKeys = false;
 let lastCapacityCheckAt = 0;
 
@@ -36,7 +36,7 @@ function getHmacKey() {
 }
 
 export function generateRideOtpCode() {
-  return String(crypto.randomInt(100000, 1000000));
+  return String(crypto.randomInt(1000, 10000));
 }
 
 export function encryptRideOtp(otp) {
@@ -81,7 +81,7 @@ async function checkOtpCapacityWarning() {
   try {
     const usedCount = await User.countDocuments({ rideOtpLookup: { $type: "string" } });
     if (usedCount >= CAPACITY_WARNING_THRESHOLD) {
-      console.warn(`[RideOTP] WARNING: ${usedCount}/${TOTAL_OTP_SPACE} (>=70%) unique 6-digit Ride OTPs are in use.`);
+      console.warn(`[RideOTP] WARNING: ${usedCount}/${TOTAL_OTP_SPACE} (>=70%) unique 4-digit Ride OTPs are in use.`);
     }
   } catch {
     // Non-fatal capacity check

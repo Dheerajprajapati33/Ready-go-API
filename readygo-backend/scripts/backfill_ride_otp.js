@@ -21,6 +21,14 @@ async function run() {
   await mongoose.connect(uri);
   await User.syncIndexes();
 
+  if (process.argv.includes("--reset")) {
+    const resetRes = await User.updateMany(
+      { role: "rider" },
+      { $unset: { rideOtpEncrypted: "", rideOtpLookup: "", rideOtpCreatedAt: "" } }
+    );
+    console.log(`[Backfill] Reset existing rider OTPs: ${resetRes.modifiedCount}`);
+  }
+
   const riders = await User.find({
     role: "rider",
     $or: [{ rideOtpLookup: { $exists: false } }, { rideOtpLookup: null }]

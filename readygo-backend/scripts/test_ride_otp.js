@@ -36,11 +36,11 @@ test("User schema hides Ride OTP fields by default and defines unique partial in
   assert.ok(hasIdx, "User schema must have unique partial index on rideOtpLookup");
 });
 
-test("Crypto helpers generate 6-digit string, encrypt/decrypt AES-256-GCM, and compare in constant time", () => {
+test("Crypto helpers generate 4-digit string, encrypt/decrypt AES-256-GCM, and compare in constant time", () => {
   const otp = generateRideOtpCode();
-  assert.match(otp, /^\d{6}$/);
+  assert.match(otp, /^\d{4}$/);
   const num = Number(otp);
-  assert.ok(num >= 100000 && num <= 999999);
+  assert.ok(num >= 1000 && num <= 9999);
 
   const enc1 = encryptRideOtp(otp);
   const enc2 = encryptRideOtp(otp);
@@ -52,8 +52,8 @@ test("Crypto helpers generate 6-digit string, encrypt/decrypt AES-256-GCM, and c
   assert.equal(lookup.length, 64);
 
   assert.equal(verifyRideOtpConstantTime(otp, otp), true);
-  assert.equal(verifyRideOtpConstantTime("000000", otp), false);
-  assert.equal(verifyRideOtpConstantTime("1234", otp), false);
+  assert.equal(verifyRideOtpConstantTime("0000", otp), false);
+  assert.equal(verifyRideOtpConstantTime("123456", otp), false);
 });
 
 test("getOrCreateRiderOtp is atomic under concurrency and retries on unique lookup collision", async () => {
@@ -118,8 +118,8 @@ test("End-to-end HTTP tests for GET /rides/:rideId and POST /driver/rides/:rideI
   const otherDriverId = new mongoose.Types.ObjectId();
   const rideId = new mongoose.Types.ObjectId();
 
-  const riderOtp = "482913";
-  const otherRiderOtp = "739104";
+  const riderOtp = "4829";
+  const otherRiderOtp = "7391";
 
   const users = new Map([
     [String(riderId), { _id: riderId, role: "rider", status: "ACTIVE", fullName: "Rider One", rideOtpEncrypted: encryptRideOtp(riderOtp), rideOtpLookup: computeRideOtpLookup(riderOtp) }],
@@ -244,7 +244,7 @@ test("End-to-end HTTP tests for GET /rides/:rideId and POST /driver/rides/:rideI
     // 7. Wrong OTP & another rider's OTP -> 422 INVALID_RIDE_OTP (many times in a row, no lockout)
     for (let i = 0; i < 6; i++) {
       const bad = await req("POST", `/driver/rides/${rideId}/start`, driverToken, {
-        latitude: 25.6194, longitude: 85.1419, otp: i === 0 ? otherRiderOtp : "000000"
+        latitude: 25.6194, longitude: 85.1419, otp: i === 0 ? otherRiderOtp : "0000"
       });
       assert.equal(bad.status, 422);
       assert.equal(bad.json.code, "INVALID_RIDE_OTP");
