@@ -228,6 +228,7 @@ export async function reconcileProcessingRide(ride) {
 
     const result = await fetchRazorpayOrderPayments(payment.gatewayOrderId);
     const items = result?.items || [];
+    await Ride.updateOne({ _id: ride._id }, { $set: { processingCheckedAt: new Date() } }).catch(() => {});
 
     const captured = items.find(p => p.status === "captured");
     if (captured) {
@@ -251,4 +252,59 @@ export async function reconcileProcessingRide(ride) {
   }
 
   return ride;
+}
+
+const PROCESSING_RECHECK_INTERVAL_MS = 60 * 1000; // 1 minute
+
+/**
+ * Compute all pending payments for a rider directly from Ride records.
+ * Reconciles stale PROCESSING rides (> 1 min since last check) with Razorpay.
+ */
+export async function getPendingPaymentsForRider(riderId, { reconcileStaleProcessing = true } = {}) {
+  const rides = await Ride.find({
+    riderId,
+    status: "COMPLETED",
+    paymentMethod: { $in: ["UPI", "CARD"] },
+    paymentStatus: { $in: ["PENDING", "PROCESSING", "FAILED"] }
+  }).sort({ createdAt: 1 });
+
+  if (rides.length === 0) {
+    return { totalPaise: 0, payments: [], rideIds: [] };
+  }
+
+  if (reconcileStaleProcessing) {
+    const now = Date.now();
+    for (const ride of rides) {
+      if (ride.paymentStatus === "PROCESSING") {
+        const lastChecked = ride.processingCheckedAt ? new Date(ride.processingCheckedAt).getTime() : 0;
+        if (!lastChecked || now - lastChecked > PROCESSING_RECHECK_INTERVAL_MS) {
+          await reconcileProcessingRide(ride);
+        }
+      }
+    }
+  }
+
+  const stillPending = rides.filter(r =>
+    ["PENDING", "PROCESSING", "FAILED"].includes(r.paymentStatus)
+  );
+
+  let totalPaise = 0;
+  const payments = stillPending.map(r => {
+    const farePaise = getRideFarePaise(r);
+    totalPaise += farePaise;
+    return {
+      rideId: String(r._id),
+      farePaise,
+      paymentMethod: r.paymentMethod,
+      paymentStatus: r.paymentStatus,
+      completedAt: r.completedAt || null,
+      createdAt: r.createdAt
+    };
+  });
+
+  return {
+    totalPaise,
+    payments,
+    rideIds: payments.map(p => p.rideId)
+  };
 }

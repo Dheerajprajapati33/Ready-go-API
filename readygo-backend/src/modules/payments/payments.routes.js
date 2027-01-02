@@ -14,6 +14,7 @@ import {
   verifyRazorpaySignature,
   verifyRazorpayWebhookSignature,
   fetchRazorpayPayment,
+  fetchRazorpayOrder,
   refundRazorpayPayment,
   isRazorpayConfigured,
   getRazorpayKeyId
@@ -24,7 +25,8 @@ import {
   settlePaymentSucceeded,
   settlePaymentProcessing,
   settlePaymentFailed,
-  reconcileProcessingRide
+  reconcileProcessingRide,
+  getPendingPaymentsForRider
 } from "../../services/paymentSettlementService.js";
 
 const router = Router();
@@ -71,6 +73,14 @@ router.get("/payments/methods", requireAuth, (req, res) => {
     { id: "cash", type: "CASH", enabled: true, title: "Cash on Drop" }
   ], "Payment methods retrieved");
 });
+
+// Pending Payments for Logged-in Rider
+router.get("/payments/pending", requireAuth, allowRoles("rider", "admin"), asyncHandler(async (req, res) => {
+  const { totalPaise, payments } = await getPendingPaymentsForRider(req.user._id, {
+    reconcileStaleProcessing: true
+  });
+  return ok(res, { totalPaise, payments }, "Pending payments retrieved");
+}));
 
 // Payment Gateway Configuration for Frontend
 router.get("/payments/config", requireAuth, (req, res) => {
@@ -238,14 +248,31 @@ router.post("/payments/intents", requireAuth, validateBody(createIntentSchema), 
       }).sort({ createdAt: -1 });
 
       if (existingUnpaid) {
-        return ok(res, {
-          paymentId: existingUnpaid._id,
-          orderId: existingUnpaid.gatewayOrderId,
-          keyId: isRzp ? getRazorpayKeyId() : undefined,
-          amountPaise: existingUnpaid.amountPaise,
-          currency: "INR",
-          status: "CREATED"
-        }, "Existing payment order returned");
+        let canReuseOrder = true;
+        if (isRzp && existingUnpaid.gatewayOrderId) {
+          const ageMs = Date.now() - new Date(existingUnpaid.createdAt).getTime();
+          if (ageMs > 15 * 60 * 1000) {
+            try {
+              const rzpOrder = await fetchRazorpayOrder(existingUnpaid.gatewayOrderId);
+              if (!rzpOrder || !["created", "attempted"].includes(rzpOrder.status) || Number(rzpOrder.amount) !== Number(farePaise)) {
+                canReuseOrder = false;
+              }
+            } catch (err) {
+              canReuseOrder = false;
+            }
+          }
+        }
+
+        if (canReuseOrder) {
+          return ok(res, {
+            paymentId: existingUnpaid._id,
+            orderId: existingUnpaid.gatewayOrderId,
+            keyId: isRzp ? getRazorpayKeyId() : undefined,
+            amountPaise: existingUnpaid.amountPaise,
+            currency: "INR",
+            status: "CREATED"
+          }, "Existing payment order returned");
+        }
       }
 
       // Release stale unpaid order keys if fare changed

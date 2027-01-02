@@ -109,6 +109,17 @@ export async function fetchRazorpayPayment(razorpayPaymentId) {
   return client.payments.fetch(razorpayPaymentId);
 }
 
+export async function fetchRazorpayOrder(razorpayOrderId) {
+  const client = getRazorpayClient();
+  if (!client) {
+    const err = new Error("Razorpay credentials are not configured");
+    err.code = "RAZORPAY_NOT_CONFIGURED";
+    err.statusCode = 500;
+    throw err;
+  }
+  return client.orders.fetch(razorpayOrderId);
+}
+
 export async function fetchRazorpayOrderPayments(razorpayOrderId) {
   const client = getRazorpayClient();
   if (!client) {

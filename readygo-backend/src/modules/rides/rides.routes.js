@@ -21,7 +21,27 @@ import { formatChatMessage, resolveRideParticipant } from "../../services/chatSe
 import { getOrCreateRiderOtp } from "../../services/rideOtpService.js";
 import { computeRouteMetrics, calculateCategoryFare, findVehicleCategory, validateTripLocations } from "../../services/fareService.js";
 import { revokeRideLocationShares } from "../../services/locationShareService.js";
-import { normalizePaymentMethod, getRideFarePaise, reconcileProcessingRide } from "../../services/paymentSettlementService.js";
+import { normalizePaymentMethod, getRideFarePaise, reconcileProcessingRide, getPendingPaymentsForRider } from "../../services/paymentSettlementService.js";
+
+const riderBookingLocks = new Map();
+
+async function withRiderBookingLock(riderIdStr, fn) {
+  const prev = riderBookingLocks.get(riderIdStr) || Promise.resolve();
+  let release;
+  const current = new Promise(resolve => {
+    release = resolve;
+  });
+  riderBookingLocks.set(riderIdStr, prev.then(() => current, () => current));
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (riderBookingLocks.get(riderIdStr) === current) {
+      riderBookingLocks.delete(riderIdStr);
+    }
+  }
+}
 
 function withRidePaymentFields(rideDoc) {
   const obj = rideDoc?.toObject ? rideDoc.toObject() : { ...rideDoc };
@@ -45,128 +65,143 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
   }
   const categoryId = category.id;
 
-  let quote = null;
-  if (req.body.quoteId && mongoose.isValidObjectId(req.body.quoteId)) {
-    quote = await FareQuote.findOne({ _id: req.body.quoteId, riderId: req.user._id });
-  }
+  return withRiderBookingLock(String(req.user._id), async () => {
+    // Check pending payments on the server before creating any ride (cash, wallet, parcel, etc.)
+    const pending = await getPendingPaymentsForRider(req.user._id, { reconcileStaleProcessing: true });
+    if (pending.payments.length > 0) {
+      const rupees = (pending.totalPaise / 100).toFixed(2);
+      return fail(
+        res,
+        409,
+        `You have a pending payment of ₹${rupees}. Please clear your outstanding balance before booking another ride.`,
+        "PENDING_PAYMENT",
+        { totalPaise: pending.totalPaise, rideIds: pending.rideIds }
+      );
+    }
 
-  // Deduplicate rapid double-taps / duplicate ride creation requests within 10 seconds
-  const recentActiveRide = await Ride.findOne({
-    riderId: req.user._id,
-    status: { $in: ["REQUESTED", "SEARCHING_DRIVER"] },
-    createdAt: { $gte: new Date(Date.now() - 10000) }
-  }).sort({ createdAt: -1 });
+    let quote = null;
+    if (req.body.quoteId && mongoose.isValidObjectId(req.body.quoteId)) {
+      quote = await FareQuote.findOne({ _id: req.body.quoteId, riderId: req.user._id });
+    }
 
-  if (recentActiveRide) {
-    return ok(res, recentActiveRide, "Ride already requested; searching for nearby drivers", 200);
-  }
+    // Deduplicate rapid double-taps / duplicate ride creation requests within 10 seconds
+    const recentActiveRide = await Ride.findOne({
+      riderId: req.user._id,
+      status: { $in: ["REQUESTED", "SEARCHING_DRIVER"] },
+      createdAt: { $gte: new Date(Date.now() - 10000) }
+    }).sort({ createdAt: -1 });
 
-  const pickup = req.body.pickup || quote?.pickup;
-  const dropoff = req.body.dropoff || quote?.dropoff;
-  if (!pickup || !dropoff) {
-    return fail(res, 400, "Pickup and dropoff coordinates are required", "VALIDATION_ERROR");
-  }
+    if (recentActiveRide) {
+      return ok(res, recentActiveRide, "Ride already requested; searching for nearby drivers", 200);
+    }
 
-  let fareDetails;
-  try {
-    validateTripLocations(pickup, dropoff);
+    const pickup = req.body.pickup || quote?.pickup;
+    const dropoff = req.body.dropoff || quote?.dropoff;
+    if (!pickup || !dropoff) {
+      return fail(res, 400, "Pickup and dropoff coordinates are required", "VALIDATION_ERROR");
+    }
 
-    const hasValidQuote = Boolean(
-      quote &&
-      quote.expiresAt > new Date() &&
-      !req.body.pickup &&
-      !req.body.dropoff &&
-      typeof quote.distanceKm === "number"
-    );
+    let fareDetails;
+    try {
+      validateTripLocations(pickup, dropoff);
 
-    if (hasValidQuote) {
-      const option = quote.options?.find(o => o.categoryId.toLowerCase() === categoryId);
-      if (option && typeof option.farePaise === "number") {
-        fareDetails = {
-          baseFarePaise: category.baseFarePaise,
-          distanceFarePaise: Math.max(0, option.farePaise - category.baseFarePaise),
-          totalPaise: option.farePaise
-        };
+      const hasValidQuote = Boolean(
+        quote &&
+        quote.expiresAt > new Date() &&
+        !req.body.pickup &&
+        !req.body.dropoff &&
+        typeof quote.distanceKm === "number"
+      );
+
+      if (hasValidQuote) {
+        const option = quote.options?.find(o => o.categoryId.toLowerCase() === categoryId);
+        if (option && typeof option.farePaise === "number") {
+          fareDetails = {
+            baseFarePaise: category.baseFarePaise,
+            distanceFarePaise: Math.max(0, option.farePaise - category.baseFarePaise),
+            totalPaise: option.farePaise
+          };
+        }
       }
+
+      if (!fareDetails) {
+        const route = await computeRouteMetrics(pickup, dropoff);
+        fareDetails = calculateCategoryFare(categoryId, route.distanceKm);
+      }
+    } catch (err) {
+      return fail(res, err.statusCode || 400, err.message, err.code || "FARE_CALCULATION_FAILED");
     }
 
-    if (!fareDetails) {
-      const route = await computeRouteMetrics(pickup, dropoff);
-      fareDetails = calculateCategoryFare(categoryId, route.distanceKm);
-    }
-  } catch (err) {
-    return fail(res, err.statusCode || 400, err.message, err.code || "FARE_CALCULATION_FAILED");
-  }
+    const total = fareDetails.totalPaise;
 
-  const total = fareDetails.totalPaise;
+    // Ensure rider has a permanent Ride OTP ("get or create", atomic)
+    await getOrCreateRiderOtp(req.user._id).catch(() => {});
 
-  // Ensure rider has a permanent Ride OTP ("get or create", atomic)
-  await getOrCreateRiderOtp(req.user._id).catch(() => {});
-
-  const ride = await Ride.create({
-    riderId: req.user._id,
-    quoteId: quote?._id || new mongoose.Types.ObjectId(),
-    categoryId,
-    pickup,
-    dropoff,
-    promoCode: req.body.promoCode,
-    paymentMethodId: req.body.paymentMethodId || "cash",
-    paymentMethod: normalizePaymentMethod(req.body.paymentMethodId),
-    paymentStatus: "PENDING",
-    status: "SEARCHING_DRIVER",
-    fareBreakdown: {
-      currency: "INR",
-      baseFarePaise: fareDetails.baseFarePaise,
-      distanceFarePaise: fareDetails.distanceFarePaise,
-      totalPaise: total,
-      discountPaise: 0,
-      feesPaise: 0
-    }
-  });
-
-  emitRideStatus(ride._id, ride.status);
-  findEligibleDriversForRide(ride, { limit: 10 }).then(eligibleDrivers => {
-    console.log(`[Ride Dispatch] Found ${eligibleDrivers.length} eligible driver(s) for ride ${ride._id} (${categoryId}).`);
-    if (eligibleDrivers.length === 0) return;
-
-    const fareAmount = Math.round(total / 100);
-    const pickupAddr = pickup?.address || "Pickup Location";
-    const dropoffAddr = dropoff?.address || "Destination";
-
-    eligibleDrivers.forEach(({ driver: d, distanceText }) => {
-      // 1. Realtime Socket.IO event for in-app popup
-      emitDriverOffer(d.userId, ride._id, ride, distanceText, 30);
-
-      // 2. Background FCM Push Notification for mobile device banner
-      sendPushNotification(d.userId, {
-        title: "🚖 New Ride Request!",
-        body: `Pickup: ${pickupAddr} • Drop: ${dropoffAddr} • Fare: ₹${fareAmount}`,
-        appType: "DRIVER",
-        data: {
-          rideId: String(ride._id),
-          type: "RIDE_OFFER",
-          fareAmount: String(fareAmount),
-          screen: "RideOfferScreen"
-        }
-      }).catch(err => console.error("[FCM] Ride offer push error:", err.message));
-
-      // 3. Notification record in database
-      Notification.create({
-        notificationId: `ntf_offer_${ride._id.toString().slice(-6)}_${d.userId.toString().slice(-4)}_${Date.now()}`,
-        userId: d.userId,
-        role: "DRIVER",
-        type: "RIDE_OFFER",
-        title: "New Ride Request",
-        body: `New ${categoryId.toUpperCase()} trip request: ${pickupAddr} to ${dropoffAddr} (₹${fareAmount})`,
-        action: {
-          screen: "RideOfferScreen",
-          params: { rideId: String(ride._id) }
-        }
-      }).catch(err => console.error("[DB] Ride offer notification create error:", err.message));
+    const ride = await Ride.create({
+      riderId: req.user._id,
+      quoteId: quote?._id || new mongoose.Types.ObjectId(),
+      categoryId,
+      pickup,
+      dropoff,
+      promoCode: req.body.promoCode,
+      paymentMethodId: req.body.paymentMethodId || "cash",
+      paymentMethod: normalizePaymentMethod(req.body.paymentMethodId),
+      paymentStatus: "PENDING",
+      status: "SEARCHING_DRIVER",
+      fareBreakdown: {
+        currency: "INR",
+        baseFarePaise: fareDetails.baseFarePaise,
+        distanceFarePaise: fareDetails.distanceFarePaise,
+        totalPaise: total,
+        discountPaise: 0,
+        feesPaise: 0
+      }
     });
-  }).catch(err => console.error("[Ride Dispatch] Error finding eligible drivers:", err.message));
 
-  return ok(res, ride, "Ride requested; searching for nearby drivers", 201);
+    emitRideStatus(ride._id, ride.status);
+    findEligibleDriversForRide(ride, { limit: 10 }).then(eligibleDrivers => {
+      console.log(`[Ride Dispatch] Found ${eligibleDrivers.length} eligible driver(s) for ride ${ride._id} (${categoryId}).`);
+      if (eligibleDrivers.length === 0) return;
+
+      const fareAmount = Math.round(total / 100);
+      const pickupAddr = pickup?.address || "Pickup Location";
+      const dropoffAddr = dropoff?.address || "Destination";
+
+      eligibleDrivers.forEach(({ driver: d, distanceText }) => {
+        // 1. Realtime Socket.IO event for in-app popup
+        emitDriverOffer(d.userId, ride._id, ride, distanceText, 30);
+
+        // 2. Background FCM Push Notification for mobile device banner
+        sendPushNotification(d.userId, {
+          title: "🚖 New Ride Request!",
+          body: `Pickup: ${pickupAddr} • Drop: ${dropoffAddr} • Fare: ₹${fareAmount}`,
+          appType: "DRIVER",
+          data: {
+            rideId: String(ride._id),
+            type: "RIDE_OFFER",
+            fareAmount: String(fareAmount),
+            screen: "RideOfferScreen"
+          }
+        }).catch(err => console.error("[FCM] Ride offer push error:", err.message));
+
+        // 3. Notification record in database
+        Notification.create({
+          notificationId: `ntf_offer_${ride._id.toString().slice(-6)}_${d.userId.toString().slice(-4)}_${Date.now()}`,
+          userId: d.userId,
+          role: "DRIVER",
+          type: "RIDE_OFFER",
+          title: "New Ride Request",
+          body: `New ${categoryId.toUpperCase()} trip request: ${pickupAddr} to ${dropoffAddr} (₹${fareAmount})`,
+          action: {
+            screen: "RideOfferScreen",
+            params: { rideId: String(ride._id) }
+          }
+        }).catch(err => console.error("[DB] Ride offer notification create error:", err.message));
+      });
+    }).catch(err => console.error("[Ride Dispatch] Error finding eligible drivers:", err.message));
+
+    return ok(res, ride, "Ride requested; searching for nearby drivers", 201);
+  });
 }));
 router.get("/rider/rides", requireAuth, allowRoles("rider"), asyncHandler(async (req, res) => {
   const page = Math.max(1, Number(req.query.page) || 1);

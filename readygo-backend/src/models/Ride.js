@@ -10,6 +10,7 @@ const schema = new mongoose.Schema({
   paymentMethodId: String,
   paymentMethod: { type: String, enum: ["UPI", "CARD", "CASH", "WALLET"], default: "CASH" },
   paymentStatus: { type: String, enum: ["PENDING", "PROCESSING", "PAID", "FAILED"], default: "PENDING", index: true },
+  processingCheckedAt: { type: Date, default: null },
   driverCredited: { type: Boolean, default: false },
   fareBreakdown: {
     currency: { type: String, default: "INR" },
@@ -23,4 +24,7 @@ const schema = new mongoose.Schema({
   startedAt: Date,
   completedAt: Date
 }, { timestamps: true });
+
+schema.index({ riderId: 1, status: 1, paymentStatus: 1 });
+
 export default mongoose.model("Ride", schema);
