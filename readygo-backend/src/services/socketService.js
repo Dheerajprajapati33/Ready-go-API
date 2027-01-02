@@ -472,21 +472,36 @@ export function emitSafetySosStatus(eventId, status, updatedAt = null, riderId =
 
 /**
  * 6. payment:status
- * Payload: paymentId, status, amountPaise
+ * Payload: rideId, paymentId, status, amountPaise
  */
-export function emitPaymentStatus(paymentId, status, amountPaise, rideId = null, riderId = null) {
+export function emitPaymentStatus(paymentId, status, amountPaise, rideId = null, riderId = null, driverId = null) {
   if (!ioInstance) return;
   const payload = {
+    rideId: rideId ? String(rideId) : null,
     paymentId: String(paymentId),
     status,
     amountPaise: Number(amountPaise)
   };
 
+  const targets = [];
   if (rideId) {
-    ioInstance.to(`room:ride_${rideId}`).to(`ride:${rideId}`).emit("payment:status", payload);
+    targets.push(`room:ride_${rideId}`, `ride:${rideId}`);
   }
   if (riderId) {
-    ioInstance.to(`room:rider_${riderId}`).to(`rider:${riderId}`).to(`room:user_${riderId}`).to(`user:${riderId}`).emit("payment:status", payload);
+    const rid = String(riderId?._id || riderId);
+    targets.push(`room:rider_${rid}`, `rider:${rid}`, `room:user_${rid}`, `user:${rid}`);
+  }
+  if (driverId) {
+    const did = String(driverId?._id || driverId);
+    targets.push(`room:driver_${did}`, `driver:${did}`, `room:user_${did}`, `user:${did}`);
+  }
+
+  if (targets.length > 0) {
+    let emitter = ioInstance;
+    for (const room of targets) {
+      emitter = emitter.to(room);
+    }
+    emitter.emit("payment:status", payload);
   }
 }
 

@@ -6,7 +6,11 @@ const schema = new mongoose.Schema({
   quoteId: { type: mongoose.Schema.Types.ObjectId, ref: "FareQuote", required: true },
   categoryId: { type: String, required: true },
   pickup: point, dropoff: point,
-  promoCode: String, paymentMethodId: String,
+  promoCode: String,
+  paymentMethodId: String,
+  paymentMethod: { type: String, enum: ["UPI", "CARD", "CASH", "WALLET"], default: "CASH" },
+  paymentStatus: { type: String, enum: ["PENDING", "PROCESSING", "PAID", "FAILED"], default: "PENDING", index: true },
+  driverCredited: { type: Boolean, default: false },
   fareBreakdown: {
     currency: { type: String, default: "INR" },
     baseFarePaise: Number, distanceFarePaise: Number, timeFarePaise: Number,

@@ -51,25 +51,85 @@ export async function createRazorpayOrder({ amountPaise, receipt, currency = "IN
   return order;
 }
 
+function constantTimeHexEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 /**
- * Verify Razorpay payment signature
- * @param {Object} params
- * @param {string} params.orderId - razorpay_order_id
- * @param {string} params.paymentId - razorpay_payment_id
- * @param {string} params.signature - razorpay_signature
- * @returns {boolean} True if signature is valid
+ * Verify Razorpay payment signature using constant-time comparison
  */
 export function verifyRazorpaySignature({ orderId, paymentId, signature }) {
   const key_secret = process.env.RAZORPAY_KEY_SECRET;
   if (!key_secret) {
     throw new Error("RAZORPAY_KEY_SECRET is not configured");
   }
+  if (!orderId || !paymentId || !signature) return false;
 
   const generatedSignature = crypto
     .createHmac("sha256", key_secret)
     .update(`${orderId}|${paymentId}`)
     .digest("hex");
 
-  return generatedSignature === signature;
+  return constantTimeHexEqual(generatedSignature, signature);
+}
+
+/**
+ * Verify Razorpay webhook X-Razorpay-Signature against raw request body
+ */
+export function verifyRazorpayWebhookSignature(rawBody, signature) {
+  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  if (!webhookSecret) {
+    const err = new Error("RAZORPAY_WEBHOOK_SECRET is not configured");
+    err.code = "WEBHOOK_SECRET_MISSING";
+    err.statusCode = 500;
+    throw err;
+  }
+  if (!rawBody || !signature) return false;
+
+  const generatedSignature = crypto
+    .createHmac("sha256", webhookSecret)
+    .update(rawBody)
+    .digest("hex");
+
+  return constantTimeHexEqual(generatedSignature, signature);
+}
+
+export async function fetchRazorpayPayment(razorpayPaymentId) {
+  const client = getRazorpayClient();
+  if (!client) {
+    const err = new Error("Razorpay credentials are not configured");
+    err.code = "RAZORPAY_NOT_CONFIGURED";
+    err.statusCode = 500;
+    throw err;
+  }
+  return client.payments.fetch(razorpayPaymentId);
+}
+
+export async function fetchRazorpayOrderPayments(razorpayOrderId) {
+  const client = getRazorpayClient();
+  if (!client) {
+    const err = new Error("Razorpay credentials are not configured");
+    err.code = "RAZORPAY_NOT_CONFIGURED";
+    err.statusCode = 500;
+    throw err;
+  }
+  return client.orders.fetchPayments(razorpayOrderId);
+}
+
+export async function refundRazorpayPayment(razorpayPaymentId, amountPaise) {
+  const client = getRazorpayClient();
+  if (!client) {
+    const err = new Error("Razorpay credentials are not configured");
+    err.code = "RAZORPAY_NOT_CONFIGURED";
+    err.statusCode = 500;
+    throw err;
+  }
+  return client.payments.refund(razorpayPaymentId, {
+    amount: Math.round(amountPaise)
+  });
 }
 

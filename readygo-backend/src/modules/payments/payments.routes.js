@@ -3,19 +3,64 @@ import { Router } from "express";
 import { z } from "zod";
 import Payment from "../../models/Payment.js";
 import Ride from "../../models/Ride.js";
+import RazorpayWebhookEvent from "../../models/RazorpayWebhookEvent.js";
 import { requireAuth, allowRoles } from "../../middleware/auth.js";
 import { validateBody } from "../../middleware/validate.js";
 import { ok, fail } from "../../utils/apiResponse.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
-import { emitPaymentStatus, emitRideStatus } from "../../services/socketService.js";
+import { emitPaymentStatus } from "../../services/socketService.js";
 import {
   createRazorpayOrder,
   verifyRazorpaySignature,
+  verifyRazorpayWebhookSignature,
+  fetchRazorpayPayment,
+  refundRazorpayPayment,
   isRazorpayConfigured,
   getRazorpayKeyId
 } from "../../services/razorpayService.js";
+import {
+  normalizePaymentMethod,
+  getRideFarePaise,
+  settlePaymentSucceeded,
+  settlePaymentProcessing,
+  settlePaymentFailed,
+  reconcileProcessingRide
+} from "../../services/paymentSettlementService.js";
 
 const router = Router();
+const rideIntentLocks = new Map();
+
+async function withRideIntentLock(rideIdStr, fn) {
+  const prev = rideIntentLocks.get(rideIdStr) || Promise.resolve();
+  let release;
+  const current = new Promise(resolve => {
+    release = resolve;
+  });
+  rideIntentLocks.set(rideIdStr, prev.then(() => current, () => current));
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (rideIntentLocks.get(rideIdStr) === current) {
+      rideIntentLocks.delete(rideIdStr);
+    }
+  }
+}
+
+async function getRiderWalletBalancePaise(userId) {
+  const [topups, walletRides] = await Promise.all([
+    Payment.aggregate([
+      { $match: { userId, purpose: "WALLET_TOPUP", status: "SUCCEEDED" } },
+      { $group: { _id: null, total: { $sum: "$amountPaise" } } }
+    ]),
+    Payment.aggregate([
+      { $match: { userId, purpose: "RIDE_PAYMENT", paymentMethodId: "wallet", status: "SUCCEEDED" } },
+      { $group: { _id: null, total: { $sum: "$amountPaise" } } }
+    ])
+  ]);
+  return Math.max(0, (topups[0]?.total || 0) - (walletRides[0]?.total || 0));
+}
 
 // Payment Methods
 router.get("/payments/methods", requireAuth, (req, res) => {
@@ -46,102 +91,300 @@ const createIntentSchema = z.object({
 }).passthrough();
 
 router.post("/payments/intents", requireAuth, validateBody(createIntentSchema), asyncHandler(async (req, res) => {
-  let rideId = req.body.rideId;
-  if (typeof rideId === "string") {
-    rideId = rideId.trim();
-    if (rideId === "" || rideId.startsWith("{{")) {
-      rideId = undefined;
-    }
-  }
-
-  let amountPaise = req.body.amountPaise || (req.body.amount ? Math.round(Number(req.body.amount) * 100) : 0);
-
-  if (req.body.purpose === "RIDE_PAYMENT") {
-    let ride = null;
-    if (rideId && mongoose.isValidObjectId(rideId)) {
-      ride = await Ride.findOne({ _id: rideId, riderId: req.user._id });
-      if (!ride && req.user.role === "admin") {
-        ride = await Ride.findById(rideId);
-      }
-      if (!ride) {
-        return fail(res, 404, "Ride not found", "NOT_FOUND");
-      }
-      amountPaise = amountPaise || ride.fareBreakdown?.totalPaise || ride.farePaise;
-    } else {
-      // In Postman / testing mode when "ride_123" placeholder is sent
-      ride = await Ride.findOne({ riderId: req.user._id }).sort({ createdAt: -1 });
-      amountPaise = amountPaise || ride?.fareBreakdown?.totalPaise || ride?.farePaise || 15000;
-    }
-
-    if (!amountPaise) {
-      amountPaise = 15000;
-    }
-  } else if (req.body.purpose === "WALLET_TOPUP") {
-    amountPaise = amountPaise || 50000; // default ₹500
-  }
-
-  const cleanRideId = (rideId && mongoose.isValidObjectId(rideId))
-    ? new mongoose.Types.ObjectId(rideId)
-    : (rideId || undefined);
-
-  const key = req.get("Idempotency-Key");
-  if (key) {
-    const existing = await Payment.findOne({ idempotencyKey: key });
-    if (existing) return ok(res, existing, "Existing idempotent payment intent");
-  }
-
+  const purpose = req.body.purpose || "RIDE_PAYMENT";
+  const key = req.get("Idempotency-Key") || undefined;
   const isRzp = isRazorpayConfigured();
 
-  const payment = await Payment.create({
+  if (purpose === "RIDE_PAYMENT") {
+    const rideIdStr = typeof req.body.rideId === "string" ? req.body.rideId.trim() : String(req.body.rideId || "");
+    if (!rideIdStr || !mongoose.isValidObjectId(rideIdStr)) {
+      return fail(res, 400, "Valid rideId is required for RIDE_PAYMENT", "VALIDATION_ERROR");
+    }
+
+    const ride = await Ride.findById(rideIdStr);
+    if (!ride) {
+      return fail(res, 404, "Ride not found", "NOT_FOUND");
+    }
+    if (String(ride.riderId) !== String(req.user._id) && req.user.role !== "admin") {
+      return fail(res, 403, "Forbidden: ride does not belong to this rider", "FORBIDDEN");
+    }
+    if (ride.status !== "COMPLETED") {
+      return fail(res, 409, "Ride must be COMPLETED before payment", "RIDE_NOT_COMPLETED");
+    }
+
+    // Ignore client amount/amountPaise; use only the fare saved on the ride.
+    const farePaise = getRideFarePaise(ride);
+    if (!Number.isFinite(farePaise) || farePaise <= 0) {
+      return fail(res, 400, "Ride fare is invalid", "INVALID_RIDE_FARE");
+    }
+
+    return withRideIntentLock(rideIdStr, async () => {
+      const freshRide = await Ride.findById(rideIdStr);
+      if (freshRide.paymentStatus === "PROCESSING") {
+        await reconcileProcessingRide(freshRide);
+      }
+
+      const existingPaid = await Payment.findOne({
+        rideId: freshRide._id,
+        purpose: "RIDE_PAYMENT",
+        status: "SUCCEEDED"
+      }).sort({ createdAt: -1 });
+
+      if (freshRide.paymentStatus === "PAID" || existingPaid) {
+        return ok(res, {
+          paymentId: existingPaid?._id || null,
+          orderId: existingPaid?.gatewayOrderId || null,
+          keyId: isRzp ? getRazorpayKeyId() : undefined,
+          amountPaise: farePaise,
+          currency: "INR",
+          status: "PAID"
+        }, "Ride is already paid");
+      }
+
+      const existingProcessing = await Payment.findOne({
+        rideId: freshRide._id,
+        purpose: "RIDE_PAYMENT",
+        status: "PROCESSING"
+      }).sort({ createdAt: -1 });
+
+      if (freshRide.paymentStatus === "PROCESSING" || existingProcessing) {
+        return ok(res, {
+          paymentId: existingProcessing?._id || null,
+          orderId: existingProcessing?.gatewayOrderId || null,
+          keyId: isRzp ? getRazorpayKeyId() : undefined,
+          amountPaise: farePaise,
+          currency: "INR",
+          status: "PROCESSING"
+        }, "Payment is currently processing");
+      }
+
+      const requestedMethod = normalizePaymentMethod(req.body.paymentMethodId || freshRide.paymentMethod || freshRide.paymentMethodId);
+
+      // Wallet ride payment: debit wallet atomically in a transaction/session
+      if (requestedMethod === "WALLET") {
+        const session = await mongoose.startSession();
+        let walletPayment = null;
+        try {
+          await session.withTransaction(async () => {
+            const balancePaise = await getRiderWalletBalancePaise(req.user._id);
+            if (balancePaise < farePaise) {
+              const err = new Error("Insufficient ReadyGo Wallet balance");
+              err.statusCode = 400;
+              err.code = "INSUFFICIENT_WALLET_BALANCE";
+              throw err;
+            }
+            const [created] = await Payment.create([{
+              userId: req.user._id,
+              rideId: freshRide._id,
+              purpose: "RIDE_PAYMENT",
+              amountPaise: farePaise,
+              currency: "INR",
+              paymentMethodId: "wallet",
+              provider: "wallet",
+              idempotencyKey: key ? `wallet_${rideIdStr}_${key}` : undefined,
+              status: "SUCCEEDED"
+            }], { session });
+            walletPayment = created;
+          });
+        } catch (txErr) {
+          if (txErr.statusCode) {
+            return fail(res, txErr.statusCode, txErr.message, txErr.code);
+          }
+          // Fallback if MongoDB standalone does not support transactions
+          if (String(txErr.message || "").includes("Transaction numbers are only allowed on a replica set")) {
+            const balancePaise = await getRiderWalletBalancePaise(req.user._id);
+            if (balancePaise < farePaise) {
+              return fail(res, 400, "Insufficient ReadyGo Wallet balance", "INSUFFICIENT_WALLET_BALANCE");
+            }
+            walletPayment = await Payment.create({
+              userId: req.user._id,
+              rideId: freshRide._id,
+              purpose: "RIDE_PAYMENT",
+              amountPaise: farePaise,
+              currency: "INR",
+              paymentMethodId: "wallet",
+              provider: "wallet",
+              idempotencyKey: key ? `wallet_${rideIdStr}_${key}` : undefined,
+              status: "SUCCEEDED"
+            });
+          } else {
+            throw txErr;
+          }
+        } finally {
+          await session.endSession();
+        }
+
+        freshRide.paymentMethod = "WALLET";
+        freshRide.paymentMethodId = "wallet";
+        await freshRide.save();
+        await settlePaymentSucceeded({ payment: walletPayment });
+
+        return ok(res, {
+          paymentId: walletPayment._id,
+          amountPaise: walletPayment.amountPaise,
+          currency: "INR",
+          status: "SUCCEEDED"
+        }, "Ride paid using ReadyGo Wallet");
+      }
+
+      // UPI or Card: keep one unpaid Razorpay order per ride with the same fare
+      const existingUnpaid = await Payment.findOne({
+        rideId: freshRide._id,
+        purpose: "RIDE_PAYMENT",
+        activeRideOrderKey: rideIdStr,
+        status: { $in: ["CREATED", "PENDING"] },
+        amountPaise: farePaise,
+        gatewayOrderId: { $ne: null }
+      }).sort({ createdAt: -1 });
+
+      if (existingUnpaid) {
+        return ok(res, {
+          paymentId: existingUnpaid._id,
+          orderId: existingUnpaid.gatewayOrderId,
+          keyId: isRzp ? getRazorpayKeyId() : undefined,
+          amountPaise: existingUnpaid.amountPaise,
+          currency: "INR",
+          status: "CREATED"
+        }, "Existing payment order returned");
+      }
+
+      // Release stale unpaid order keys if fare changed
+      await Payment.updateMany(
+        { rideId: freshRide._id, activeRideOrderKey: rideIdStr, status: { $in: ["CREATED", "PENDING"] } },
+        { $unset: { activeRideOrderKey: "" }, $set: { status: "FAILED" } }
+      );
+
+      let payment;
+      try {
+        payment = await Payment.create({
+          userId: req.user._id,
+          rideId: freshRide._id,
+          purpose: "RIDE_PAYMENT",
+          amountPaise: farePaise,
+          currency: "INR",
+          paymentMethodId: requestedMethod.toLowerCase(),
+          provider: isRzp ? "razorpay" : "mock",
+          activeRideOrderKey: rideIdStr,
+          idempotencyKey: key ? `ride_${rideIdStr}_${Date.now()}_${key}` : undefined,
+          status: "CREATED"
+        });
+      } catch (dupErr) {
+        if (dupErr?.code === 11000) {
+          const concurrent = await Payment.findOne({
+            activeRideOrderKey: rideIdStr,
+            gatewayOrderId: { $ne: null }
+          }).sort({ createdAt: -1 });
+          if (concurrent) {
+            return ok(res, {
+              paymentId: concurrent._id,
+              orderId: concurrent.gatewayOrderId,
+              keyId: isRzp ? getRazorpayKeyId() : undefined,
+              amountPaise: concurrent.amountPaise,
+              currency: "INR",
+              status: "CREATED"
+            }, "Existing payment order returned");
+          }
+        }
+        throw dupErr;
+      }
+
+      if (isRzp) {
+        try {
+          const razorpayOrder = await createRazorpayOrder({
+            amountPaise: farePaise,
+            receipt: `rcpt_${payment._id}`,
+            currency: "INR",
+            notes: {
+              paymentId: String(payment._id),
+              userId: String(req.user._id),
+              rideId: rideIdStr,
+              purpose: "RIDE_PAYMENT"
+            }
+          });
+          payment.gatewayOrderId = razorpayOrder.id;
+          payment.gatewayRef = razorpayOrder.id;
+          await payment.save();
+        } catch (rzpErr) {
+          await Payment.deleteOne({ _id: payment._id });
+          console.error("[Razorpay Error]:", rzpErr.message);
+          return fail(res, 502, rzpErr.message || "Failed to create Razorpay order", "RAZORPAY_ERROR");
+        }
+      }
+
+      return ok(res, {
+        paymentId: payment._id,
+        orderId: payment.gatewayOrderId || `order_mock_${payment._id}`,
+        keyId: isRzp ? getRazorpayKeyId() : undefined,
+        amountPaise: payment.amountPaise,
+        currency: "INR",
+        status: "CREATED"
+      }, "Payment intent created", 201);
+    });
+  }
+
+  // purpose === "WALLET_TOPUP"
+  const amountPaise = req.body.amountPaise
+    ? Math.round(Number(req.body.amountPaise))
+    : (req.body.amount ? Math.round(Number(req.body.amount) * 100) : 0);
+
+  if (!Number.isFinite(amountPaise) || amountPaise < 1000 || amountPaise > 5000000) {
+    return fail(res, 400, "Wallet top-up amount must be between ₹10 and ₹50,000", "INVALID_TOPUP_AMOUNT");
+  }
+
+  if (key) {
+    const existingTopup = await Payment.findOne({ idempotencyKey: key, userId: req.user._id, purpose: "WALLET_TOPUP" });
+    if (existingTopup) {
+      return ok(res, {
+        paymentId: existingTopup._id,
+        orderId: existingTopup.gatewayOrderId || null,
+        keyId: isRzp ? getRazorpayKeyId() : undefined,
+        amountPaise: existingTopup.amountPaise,
+        currency: "INR",
+        status: existingTopup.status === "PENDING" ? "CREATED" : existingTopup.status
+      }, "Current payment intent state retrieved");
+    }
+  }
+
+  const topupPayment = await Payment.create({
     userId: req.user._id,
-    rideId: cleanRideId,
-    purpose: req.body.purpose || "RIDE_PAYMENT",
+    purpose: "WALLET_TOPUP",
     amountPaise,
     currency: "INR",
     paymentMethodId: req.body.paymentMethodId || "upi",
     provider: isRzp ? "razorpay" : "mock",
     idempotencyKey: key,
-    status: "PENDING"
+    status: "CREATED"
   });
 
-  let razorpayOrder = null;
   if (isRzp) {
     try {
-      razorpayOrder = await createRazorpayOrder({
+      const razorpayOrder = await createRazorpayOrder({
         amountPaise,
-        receipt: `rcpt_${payment._id}`,
+        receipt: `rcpt_${topupPayment._id}`,
         currency: "INR",
         notes: {
-          paymentId: String(payment._id),
+          paymentId: String(topupPayment._id),
           userId: String(req.user._id),
-          rideId: cleanRideId ? String(cleanRideId) : ""
+          purpose: "WALLET_TOPUP"
         }
       });
-      payment.gatewayOrderId = razorpayOrder.id;
-      payment.gatewayRef = razorpayOrder.id;
-      await payment.save();
+      topupPayment.gatewayOrderId = razorpayOrder.id;
+      topupPayment.gatewayRef = razorpayOrder.id;
+      await topupPayment.save();
     } catch (rzpErr) {
-      console.error("[Razorpay Error]:", rzpErr);
+      await Payment.deleteOne({ _id: topupPayment._id });
+      console.error("[Razorpay Error]:", rzpErr.message);
       return fail(res, 502, rzpErr.message || "Failed to create Razorpay order", "RAZORPAY_ERROR");
     }
   }
 
   return ok(res, {
-    paymentId: payment._id,
-    id: payment._id,
-    status: payment.status,
-    amountPaise: payment.amountPaise,
-    amount: payment.amountPaise / 100,
-    currency: "INR",
-    purpose: payment.purpose,
-    rideId: payment.rideId || null,
-    paymentMethodId: payment.paymentMethodId,
-    provider: payment.provider,
+    paymentId: topupPayment._id,
+    orderId: topupPayment.gatewayOrderId || `order_mock_${topupPayment._id}`,
     keyId: isRzp ? getRazorpayKeyId() : undefined,
-    orderId: razorpayOrder?.id || undefined,
-    razorpayOrderId: razorpayOrder?.id || undefined,
-    clientSecret: !isRzp ? `pi_mock_${payment._id}_secret` : undefined,
-    note: isRzp ? "Razorpay order created successfully" : "Payment intent created in mock mode"
+    amountPaise: topupPayment.amountPaise,
+    currency: "INR",
+    status: "CREATED"
   }, "Payment intent created", 201);
 }));
 
@@ -156,50 +399,138 @@ const handleConfirmPayment = asyncHandler(async (req, res) => {
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
 
   let p = null;
-  if (razorpay_order_id) {
-    p = await Payment.findOne({ gatewayOrderId: razorpay_order_id });
+  if (paymentId && mongoose.isValidObjectId(paymentId)) {
+    p = await Payment.findOne({ _id: paymentId, userId: req.user._id });
+    if (!p && req.user.role === "admin") {
+      p = await Payment.findById(paymentId);
+    }
   }
-  if (!p && paymentId && mongoose.isValidObjectId(paymentId)) {
-    p = await Payment.findOne({ _id: paymentId, userId: req.user._id }) || await Payment.findById(paymentId);
+  if (!p && razorpay_order_id) {
+    p = await Payment.findOne({ gatewayOrderId: razorpay_order_id, userId: req.user._id });
   }
   if (!p && paymentId) {
-    p = await Payment.findOne({ idempotencyKey: paymentId });
+    p = await Payment.findOne({ idempotencyKey: paymentId, userId: req.user._id });
   }
 
-  if (!p) return fail(res, 404, "Payment record not found", "NOT_FOUND");
+  if (!p) {
+    // Check if it exists for another user so we return 403 rather than 404
+    const otherPayment = paymentId && mongoose.isValidObjectId(paymentId)
+      ? await Payment.findById(paymentId).select("_id userId").lean()
+      : null;
+    if (otherPayment && String(otherPayment.userId) !== String(req.user._id)) {
+      return fail(res, 403, "Forbidden: payment does not belong to this rider", "FORBIDDEN");
+    }
+    return fail(res, 404, "Payment record not found", "NOT_FOUND");
+  }
 
-  // Razorpay Signature Verification
-  if (isRazorpayConfigured() && (razorpay_signature || p.provider === "razorpay")) {
+  if (req.user.role === "driver" || (String(p.userId) !== String(req.user._id) && req.user.role !== "admin")) {
+    return fail(res, 403, "Forbidden: only the owning rider can verify this payment", "FORBIDDEN");
+  }
+
+  if (p.rideId && mongoose.isValidObjectId(p.rideId)) {
+    const ride = await Ride.findById(p.rideId).select("riderId").lean();
+    if (ride && String(ride.riderId) !== String(req.user._id) && req.user.role !== "admin") {
+      return fail(res, 403, "Forbidden: ride does not belong to this rider", "FORBIDDEN");
+    }
+  }
+
+  // Idempotent: already SUCCEEDED -> return success without changing anything
+  if (p.status === "SUCCEEDED") {
+    return ok(res, {
+      paymentId: p._id,
+      id: p._id,
+      status: "SUCCEEDED",
+      amountPaise: p.amountPaise,
+      amount: p.amountPaise / 100,
+      currency: p.currency || "INR",
+      paymentMethodId: p.paymentMethodId,
+      gatewayOrderId: p.gatewayOrderId || null,
+      gatewayPaymentId: p.gatewayPaymentId || null,
+      paidAt: p.updatedAt
+    }, "Payment already verified");
+  }
+
+  // Razorpay Signature + API Verification
+  if (p.provider === "razorpay" || (isRazorpayConfigured() && razorpay_signature)) {
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
       return fail(res, 400, "razorpay_order_id, razorpay_payment_id, and razorpay_signature are required", "VALIDATION_ERROR");
     }
 
+    const savedOrderId = p.gatewayOrderId;
+    if (!savedOrderId || savedOrderId !== razorpay_order_id) {
+      return fail(res, 400, "Order ID does not match saved payment order", "ORDER_MISMATCH");
+    }
+
     const isValid = verifyRazorpaySignature({
-      orderId: razorpay_order_id,
+      orderId: savedOrderId,
       paymentId: razorpay_payment_id,
       signature: razorpay_signature
     });
 
     if (!isValid) {
-      p.status = "FAILED";
-      await p.save();
+      await settlePaymentFailed({ payment: p, razorpayPaymentId: razorpay_payment_id });
       return fail(res, 400, "Razorpay payment signature verification failed", "SIGNATURE_VERIFICATION_FAILED");
     }
 
-    p.gatewayPaymentId = razorpay_payment_id;
-    p.gatewaySignature = razorpay_signature;
-    p.gatewayRef = razorpay_payment_id;
+    let rzpPayment;
+    try {
+      rzpPayment = await fetchRazorpayPayment(razorpay_payment_id);
+    } catch (rzpErr) {
+      console.error("[Razorpay Fetch Error]:", rzpErr.message);
+      return fail(res, 502, "Unable to verify payment status with Razorpay", "RAZORPAY_FETCH_FAILED");
+    }
+
+    if (
+      rzpPayment.order_id !== savedOrderId ||
+      Number(rzpPayment.amount) !== Number(p.amountPaise) ||
+      String(rzpPayment.currency || "").toUpperCase() !== String(p.currency || "INR").toUpperCase()
+    ) {
+      return fail(res, 400, "Razorpay payment details do not match order", "PAYMENT_DETAILS_MISMATCH");
+    }
+
+    if (rzpPayment.status === "captured") {
+      await settlePaymentSucceeded({
+        payment: p,
+        razorpayPaymentId: razorpay_payment_id,
+        razorpaySignature: razorpay_signature
+      });
+    } else if (rzpPayment.status === "authorized") {
+      await settlePaymentProcessing({
+        payment: p,
+        razorpayPaymentId: razorpay_payment_id
+      });
+      return ok(res, {
+        paymentId: p._id,
+        id: p._id,
+        status: "PROCESSING",
+        amountPaise: p.amountPaise,
+        amount: p.amountPaise / 100,
+        currency: p.currency || "INR",
+        paymentMethodId: p.paymentMethodId,
+        gatewayOrderId: p.gatewayOrderId || null,
+        gatewayPaymentId: razorpay_payment_id
+      }, "Payment is authorized and processing");
+    } else if (rzpPayment.status === "failed") {
+      await settlePaymentFailed({ payment: p, razorpayPaymentId: razorpay_payment_id });
+      return fail(res, 400, "Payment failed at gateway", "PAYMENT_FAILED");
+    } else {
+      await settlePaymentProcessing({ payment: p, razorpayPaymentId: razorpay_payment_id });
+      return ok(res, {
+        paymentId: p._id,
+        id: p._id,
+        status: "PROCESSING",
+        amountPaise: p.amountPaise,
+        amount: p.amountPaise / 100,
+        currency: p.currency || "INR",
+        paymentMethodId: p.paymentMethodId,
+        gatewayOrderId: p.gatewayOrderId || null,
+        gatewayPaymentId: razorpay_payment_id
+      }, "Payment is processing");
+    }
+  } else {
+    // Mock mode
+    await settlePaymentSucceeded({ payment: p });
   }
-
-  p.status = "SUCCEEDED";
-  await p.save();
-
-  if (p.rideId && mongoose.isValidObjectId(p.rideId)) {
-    await Ride.updateOne({ _id: p.rideId }, { $set: { paymentStatus: "PAID", status: "COMPLETED" } });
-    emitRideStatus(p.rideId, "COMPLETED");
-  }
-
-  emitPaymentStatus(p._id, p.status, p.amountPaise, p.rideId, p.userId);
 
   return ok(res, {
     paymentId: p._id,
@@ -303,7 +634,91 @@ router.post("/rider/wallet/topups", requireAuth, validateBody(z.object({
   }, "Wallet top-up successful", 201);
 }));
 
-router.post("/payments/webhooks/:provider", (req, res) => ok(res, { received: true }, "Webhook received"));
+const handleRazorpayWebhook = asyncHandler(async (req, res) => {
+  const signature = req.get("X-Razorpay-Signature") || req.get("x-razorpay-signature");
+  const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}), "utf8");
+
+  let isValidSig = false;
+  try {
+    isValidSig = verifyRazorpayWebhookSignature(rawBody, signature);
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message, err.code || "WEBHOOK_CONFIG_ERROR");
+  }
+
+  if (!isValidSig) {
+    return fail(res, 400, "Invalid Razorpay webhook signature", "INVALID_WEBHOOK_SIGNATURE");
+  }
+
+  const eventId = req.get("x-razorpay-event-id") || req.get("X-Razorpay-Event-Id");
+  const eventName = req.body?.event || "unknown";
+
+  if (eventId) {
+    try {
+      await RazorpayWebhookEvent.create({
+        eventId,
+        event: eventName,
+        payload: req.body
+      });
+    } catch (dupErr) {
+      if (dupErr?.code === 11000) {
+        return ok(res, { received: true, duplicate: true }, "Duplicate webhook event skipped");
+      }
+      throw dupErr;
+    }
+  }
+
+  const paymentEntity = req.body?.payload?.payment?.entity || null;
+  const orderEntity = req.body?.payload?.order?.entity || null;
+  const orderId = paymentEntity?.order_id || orderEntity?.id || null;
+  const rzpPaymentId = paymentEntity?.id || null;
+
+  if (!orderId) {
+    return ok(res, { received: true }, "Webhook acknowledged");
+  }
+
+  const payment = await Payment.findOne({ gatewayOrderId: orderId });
+  if (!payment) {
+    return ok(res, { received: true }, "Webhook acknowledged (order not found locally)");
+  }
+
+  if (eventName === "payment.captured" || eventName === "order.paid") {
+    if (payment.purpose === "RIDE_PAYMENT" && payment.rideId) {
+      const ride = await Ride.findById(payment.rideId).select("paymentStatus").lean();
+      if (
+        ride?.paymentStatus === "PAID" &&
+        rzpPaymentId &&
+        payment.gatewayPaymentId &&
+        payment.gatewayPaymentId !== rzpPaymentId
+      ) {
+        // Second payment captured for an already-paid ride -> refund it automatically
+        await refundRazorpayPayment(rzpPaymentId, paymentEntity?.amount || payment.amountPaise).catch(err => {
+          console.error("[Razorpay Auto-Refund Error]:", err.message);
+        });
+        return ok(res, { received: true, refundedDuplicate: true }, "Duplicate payment refunded");
+      }
+    }
+
+    await settlePaymentSucceeded({
+      payment,
+      razorpayPaymentId: rzpPaymentId
+    });
+  } else if (eventName === "payment.authorized") {
+    await settlePaymentProcessing({
+      payment,
+      razorpayPaymentId: rzpPaymentId
+    });
+  } else if (eventName === "payment.failed") {
+    await settlePaymentFailed({
+      payment,
+      razorpayPaymentId: rzpPaymentId
+    });
+  }
+
+  return ok(res, { received: true }, "Webhook processed");
+});
+
+router.post("/payments/webhook", handleRazorpayWebhook);
+router.post("/payments/webhooks/:provider", handleRazorpayWebhook);
 
 // Payment Reconciliation Handler for Admin & Finance
 export const handlePaymentReconciliation = asyncHandler(async (req, res) => {

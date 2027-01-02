@@ -21,6 +21,15 @@ import { formatChatMessage, resolveRideParticipant } from "../../services/chatSe
 import { getOrCreateRiderOtp } from "../../services/rideOtpService.js";
 import { computeRouteMetrics, calculateCategoryFare, findVehicleCategory, validateTripLocations } from "../../services/fareService.js";
 import { revokeRideLocationShares } from "../../services/locationShareService.js";
+import { normalizePaymentMethod, getRideFarePaise, reconcileProcessingRide } from "../../services/paymentSettlementService.js";
+
+function withRidePaymentFields(rideDoc) {
+  const obj = rideDoc?.toObject ? rideDoc.toObject() : { ...rideDoc };
+  obj.paymentMethod = normalizePaymentMethod(obj.paymentMethod || obj.paymentMethodId);
+  obj.paymentStatus = obj.paymentStatus || "PENDING";
+  obj.farePaise = getRideFarePaise(obj);
+  return obj;
+}
 const router=Router();
 router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
   quoteId: z.string().optional(),
@@ -102,6 +111,8 @@ router.post("/rides", requireAuth, allowRoles("rider"), validateBody(z.object({
     dropoff,
     promoCode: req.body.promoCode,
     paymentMethodId: req.body.paymentMethodId || "cash",
+    paymentMethod: normalizePaymentMethod(req.body.paymentMethodId),
+    paymentStatus: "PENDING",
     status: "SEARCHING_DRIVER",
     fareBreakdown: {
       currency: "INR",
@@ -174,7 +185,8 @@ router.get("/rider/rides", requireAuth, allowRoles("rider"), asyncHandler(async 
       .limit(limit),
     Ride.countDocuments(filter)
   ]);
-  return ok(res, { items, pagination: { page, limit, total } });
+  const formattedItems = items.map(withRidePaymentFields);
+  return ok(res, { items: formattedItems, pagination: { page, limit, total } });
 }));
 
 router.get("/rides/:rideId/messages", requireAuth, asyncHandler(async (req, res) => {
@@ -216,8 +228,12 @@ router.get("/rides/:rideId", requireAuth, asyncHandler(async (req, res) => {
     return fail(res, 403, "Not allowed to view this ride", "FORBIDDEN");
   }
 
+  if (ride.paymentStatus === "PROCESSING") {
+    await reconcileProcessingRide(ride);
+  }
+
   // Populate driver profile and real user details safely
-  const rideObj = ride.toObject ? ride.toObject() : { ...ride };
+  const rideObj = withRidePaymentFields(ride);
   delete rideObj.otp;
   delete rideObj.startPin;
   delete rideObj.pin;
@@ -302,9 +318,14 @@ const handleGetReceipt = asyncHandler(async (req, res) => {
     return fail(res, 403, "Forbidden: Rider can only access authorized ride receipts", "FORBIDDEN");
   }
 
-  const farePaise = ride.fareBreakdown?.totalPaise || ride.farePaise || 0;
+  if (ride.paymentStatus === "PROCESSING") {
+    await reconcileProcessingRide(ride);
+  }
+
+  const farePaise = getRideFarePaise(ride);
   const currency = ride.fareBreakdown?.currency || "INR";
   const paymentStatus = ride.paymentStatus || "PENDING";
+  const paymentMethod = normalizePaymentMethod(ride.paymentMethod || ride.paymentMethodId);
   const rideId = String(ride._id);
 
   const receiptData = {
@@ -312,6 +333,7 @@ const handleGetReceipt = asyncHandler(async (req, res) => {
     farePaise,
     fareAmount: farePaise / 100,
     currency,
+    paymentMethod,
     paymentStatus,
     status: ride.status,
     fareBreakdown: ride.fareBreakdown || {
@@ -331,6 +353,7 @@ const handleGetReceipt = asyncHandler(async (req, res) => {
       rideId,
       farePaise,
       currency,
+      paymentMethod,
       paymentStatus
     },
     data: receiptData,

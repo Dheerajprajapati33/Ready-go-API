@@ -11,7 +11,14 @@ const schema = new mongoose.Schema({
   gatewayOrderId: String,
   gatewayPaymentId: String,
   gatewaySignature: String,
-  status: { type: String, enum: ["PENDING", "SUCCEEDED", "FAILED", "REFUNDED"], default: "PENDING", index: true },
+  status: { type: String, enum: ["CREATED", "PENDING", "PROCESSING", "SUCCEEDED", "FAILED", "REFUNDED"], default: "PENDING", index: true },
+  activeRideOrderKey: { type: String },
   idempotencyKey: { type: String, index: true, sparse: true, unique: true }
 }, { timestamps: true });
+
+schema.index(
+  { activeRideOrderKey: 1 },
+  { unique: true, partialFilterExpression: { activeRideOrderKey: { $type: "string" } } }
+);
+
 export default mongoose.model("Payment", schema);

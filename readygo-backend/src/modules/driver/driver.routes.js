@@ -20,6 +20,7 @@ import { isDriverVehicleEligible } from "../../services/rideMatchingService.js";
 import { formatChatMessage, resolveRideParticipant } from "../../services/chatService.js";
 import { verifyRiderRideOtp } from "../../services/rideOtpService.js";
 import { revokeRideLocationShares } from "../../services/locationShareService.js";
+import { normalizePaymentMethod, getRideFarePaise, reconcileProcessingRide } from "../../services/paymentSettlementService.js";
 import driverAuthRoutes from "./driverAuth.routes.js";
 const router=Router();
 router.use("/driver/auth", driverAuthRoutes);
@@ -1039,9 +1040,13 @@ router.post("/driver/rides/:rideId/complete", requireAuth, allowRoles("driver", 
 
   ride.status = "COMPLETED";
   ride.completedAt = new Date();
+  ride.paymentMethod = normalizePaymentMethod(ride.paymentMethod || ride.paymentMethodId);
+  if (ride.paymentStatus !== "PAID") {
+    ride.paymentStatus = "PENDING";
+  }
   await ride.save();
   await revokeRideLocationShares(ride._id).catch(() => {});
-  emitRideStatus(ride._id, ride.status);
+  emitRideStatus(ride._id, ride.status, ride.completedAt, ride.riderId, ride.driverId);
 
   if (ride.riderId) {
     const totalFare = ride.fareBreakdown?.totalPaise ? (ride.fareBreakdown.totalPaise / 100) : 50;
@@ -1051,7 +1056,7 @@ router.post("/driver/rides/:rideId/complete", requireAuth, allowRoles("driver", 
       appType: "RIDER",
       data: {
         rideId: String(ride._id),
-        type: "TRIP_COMPLETED",
+        type: "ride_completed",
         screen: "RideReceiptScreen"
       }
     }).catch(err => console.error("[FCM] Trip completed push error:", err.message));
@@ -1089,7 +1094,14 @@ router.get("/driver/rides/:rideId", requireAuth, allowRoles("driver", "admin", "
     return fail(res, 403, "Forbidden", "FORBIDDEN");
   }
 
+  if (ride.paymentStatus === "PROCESSING") {
+    await reconcileProcessingRide(ride);
+  }
+
   const rideObj = ride.toObject ? ride.toObject() : { ...ride };
+  rideObj.paymentMethod = normalizePaymentMethod(rideObj.paymentMethod || rideObj.paymentMethodId);
+  rideObj.paymentStatus = rideObj.paymentStatus || "PENDING";
+  rideObj.farePaise = getRideFarePaise(rideObj);
   if (ride.riderId) {
     const rawRiderId = ride.riderId?._id || ride.riderId;
     const riderUser = await User.findById(rawRiderId).select("fullName phone avatarUrl");
